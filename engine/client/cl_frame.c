@@ -935,6 +935,10 @@ qboolean CL_AddVisibleEntity( cl_entity_t *ent, int entityType )
 	if( !ent || !ent->model )
 		return false;
 
+	// demo tools: entity filters (players only, selected player, radius ...)
+	if( cls.demoplayback && !CL_DemoEntityAllowed( ent ))
+		return false;
+
 	// don't add the player in firstperson mode
 	if( RP_LOCALCLIENT( ent ))
 	{
@@ -1286,7 +1290,9 @@ process frame interpolation etc
 */
 void CL_EmitEntities( void )
 {
-	if( cl.paused ) return; // don't waste time
+	// don't waste time, except when a demo filter changed and the draw list must be rebuilt
+	if( cl.paused && !CL_DemoRefreshEntities( ))
+		return;
 
 	// not in server yet, no entities to redraw
 	if( cls.state != ca_active || !cl.validsequence )

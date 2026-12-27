@@ -1428,12 +1428,28 @@ static void R_LightLambert( vec4_t light[MAX_LOCALLIGHTS], const vec3_t normal, 
 	}
 }
 
+// demo tools: player look override, filled by R_StudioDrawPoints
+static struct
+{
+	qboolean	active;
+	qboolean	unlit;		// constant color, no lighting
+	int		texture;	// forced texture, 0 = keep the skin
+	int		cull;		// forced cull mode, 0 = engine default
+	float		color[3];	// 0..1, constant color or tint
+} g_pvis;
+
 static void R_StudioSetColorArray( short *ptricmds, vec3_t *pstudionorms, byte *color )
 {
 	float	*lv = (float *)g_studio.lightvalues[ptricmds[1]];
 
 	color[3] = tr.blend * 255;
 	R_LightLambert( g_studio.lightpos[ptricmds[0]], pstudionorms[ptricmds[1]], lv, color );
+
+	if( g_pvis.active )
+	{
+		for( int i = 0; i < 3; i++ )
+			color[i] = g_pvis.unlit ? (byte)( g_pvis.color[i] * 255.0f ) : (byte)( color[i] * g_pvis.color[i] );
+	}
 }
 
 static void R_StudioSetColorBegin( short *ptricmds, vec3_t *pstudionorms )
@@ -1482,6 +1498,12 @@ static void R_StudioSetupSkin( studiohdr_t *ptexturehdr, int index )
 
 	if( FBitSet( g_nForceFaceFlags, STUDIO_NF_CHROME ))
 		return;
+
+	if( g_pvis.active && g_pvis.texture )
+	{
+		GL_Bind( XASH_TEXTURE0, g_pvis.texture );
+		return;
+	}
 
 	if( ptexturehdr == NULL )
 		return;
@@ -1945,7 +1967,7 @@ R_StudioDrawPoints
 
 ===============
 */
-static void R_StudioDrawPoints( void )
+static void R_StudioDrawPointsBase( void )
 {
 	float		shellscale = 0.0f;
 	qboolean		need_sort = false;
@@ -2071,7 +2093,7 @@ static void R_StudioDrawPoints( void )
 		else
 		{
 			tr.fFlipViewModel = false;
-			GL_Cull( GL_FRONT );
+			GL_Cull( g_pvis.active && g_pvis.cull ? g_pvis.cull : GL_FRONT );
 		}
 	}
 
@@ -2126,6 +2148,179 @@ static void R_StudioDrawPoints( void )
 		r_stats.c_studio_polys += pmesh->numtris;
 		tr.blend = oldblend;
 	}
+}
+
+static void R_StudioSetForceFaceFlags( int flags );
+static void R_StudioSetChromeOrigin( void );
+static void GL_StudioSetRenderMode( int rendermode );
+
+/*
+====================
+R_StudioPlayerVisActive
+
+demo tools: are the player look overrides on for the model being drawn?
+====================
+*/
+static qboolean R_StudioPlayerVisActive( void )
+{
+	cl_entity_t *e = RI.currententity;
+
+	if( !e || e == tr.viewent )
+		return false;
+
+	if( !e->player && ( e->index < 1 || e->index > gp_cl->maxclients ))
+		return false;
+
+	return r_demo_pmode.value != 0.0f || r_demo_pmaterial.value != 0.0f || r_demo_pthrough.value != 0.0f
+		|| r_demo_pglow.value > 0.0f || r_demo_poutline.value != 0.0f;
+}
+
+static void R_StudioVisDraw( qboolean wire, float width )
+{
+	if( wire )
+	{
+		GL_Cull( GL_NONE );
+		pglPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
+		pglLineWidth( width );
+	}
+
+	R_StudioDrawPointsBase();
+
+	if( wire )
+	{
+		pglPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+		pglLineWidth( 1.0f );
+		GL_Cull( GL_FRONT );
+	}
+}
+
+/*
+===============
+R_StudioDrawPoints
+
+the function the client's studio renderer calls (IEngineStudio::StudioDrawPoints) and the
+built-in renderer too. demo tools: solid / shaded / wireframe players, skin override,
+through-walls (chams), glow shell and outline are done here, the mesh drawing is unchanged.
+===============
+*/
+static void R_StudioDrawPoints( void )
+{
+	cl_entity_t *e = RI.currententity;
+	int mode, material, texture = 0;
+	qboolean wire;
+	float vis[3], hid[3];
+
+	if( !R_StudioPlayerVisActive( ))
+	{
+		R_StudioDrawPointsBase();
+		return;
+	}
+
+	mode = (int)r_demo_pmode.value;
+	material = (int)r_demo_pmaterial.value;
+	wire = ( mode == 3 );
+
+	R_DemoParseColor( &r_demo_pcolor, vis );
+	R_DemoParseColor( &r_demo_phidden, hid );
+
+	switch( material )
+	{
+	case 1: texture = tr.whiteTexture; break;
+	case 2: texture = tr.grayTexture; break;
+	case 3: texture = tr.blackTexture; break;
+	case 4: texture = tr.defaultTexture; break;
+	}
+
+	// solid and wireframe never use the skin
+	if( mode == 1 || wire )
+		texture = tr.whiteTexture;
+
+	// parts behind the map: flat color, no depth write
+	if( r_demo_pthrough.value != 0.0f )
+	{
+		g_pvis.active = true;
+		g_pvis.unlit = true;
+		g_pvis.texture = tr.whiteTexture;
+		g_pvis.cull = wire ? GL_NONE : 0;
+		VectorCopy( hid, g_pvis.color );
+
+		pglDepthFunc( GL_GREATER );
+		pglDepthMask( GL_FALSE );
+		R_StudioVisDraw( wire, 1.5f );
+		pglDepthFunc( GL_LEQUAL );
+		pglDepthMask( GL_TRUE );
+	}
+
+	// the visible parts
+	g_pvis.active = ( mode != 0 || texture != 0 );
+	g_pvis.unlit = ( mode == 1 || wire );
+	g_pvis.texture = texture;
+	g_pvis.cull = wire ? GL_NONE : 0;
+
+	if( mode == 0 ) VectorSet( g_pvis.color, 1.0f, 1.0f, 1.0f );
+	else VectorCopy( vis, g_pvis.color );
+
+	R_StudioVisDraw( wire, 1.5f );
+
+	// glow: the engine's glow shell, colored by the entity render color
+	if( r_demo_pglow.value > 0.0f )
+	{
+		color24 savedcolor = e->curstate.rendercolor;
+		int savedfx = e->curstate.renderfx;
+		int savedamt = e->curstate.renderamt;
+		float gc[3];
+
+		R_DemoParseColor( &r_demo_pglowcolor, gc );
+		g_pvis.active = false;
+
+		e->curstate.rendercolor.r = (byte)( gc[0] * 255.0f );
+		e->curstate.rendercolor.g = (byte)( gc[1] * 255.0f );
+		e->curstate.rendercolor.b = (byte)( gc[2] * 255.0f );
+		e->curstate.renderamt = bound( 1, (int)r_demo_pglow.value, 255 );
+		e->curstate.renderfx = kRenderFxGlowShell;
+
+		R_StudioSetChromeOrigin();
+		R_StudioSetForceFaceFlags( STUDIO_NF_CHROME );
+		TriSpriteTexture( gEngfuncs.GetDefaultSprite( REF_CHROME_SPRITE ), 0 );
+		GL_StudioSetRenderMode( kRenderTransAdd );
+		R_StudioDrawPointsBase();
+		R_StudioSetForceFaceFlags( 0 );
+
+		// back to what the caller had set up
+		pglDisable( GL_BLEND );
+		pglDepthMask( GL_TRUE );
+		if( e->curstate.rendermode != kRenderNormal )
+			GL_StudioSetRenderMode( e->curstate.rendermode );
+
+		e->curstate.renderfx = savedfx;
+		e->curstate.renderamt = savedamt;
+		e->curstate.rendercolor = savedcolor;
+	}
+
+	// outline: the far side of the model as thick lines, the depth buffer hides all but the silhouette
+	if( r_demo_poutline.value != 0.0f )
+	{
+		float oc[3];
+
+		R_DemoParseColor( &r_demo_poutcolor, oc );
+
+		g_pvis.active = true;
+		g_pvis.unlit = true;
+		g_pvis.texture = tr.whiteTexture;
+		g_pvis.cull = GL_BACK;
+		VectorCopy( oc, g_pvis.color );
+
+		pglPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
+		pglLineWidth( bound( 1.0f, r_demo_poutwidth.value, 10.0f ));
+		R_StudioDrawPointsBase();
+		pglPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+		pglLineWidth( 1.0f );
+		GL_Cull( GL_FRONT );
+	}
+
+	g_pvis.active = false;
+	g_pvis.cull = 0;
+	g_pvis.texture = 0;
 }
 
 /*
@@ -2819,6 +3014,7 @@ static void R_StudioRenderModel( void )
 {
 	R_StudioSetChromeOrigin();
 	R_StudioSetForceFaceFlags( 0 );
+
 
 	if( RI.currententity->curstate.renderfx == kRenderFxGlowShell )
 	{

@@ -35,6 +35,22 @@ static CVAR_DEFINE_AUTO( scr_drawversion, "1", FCVAR_ARCHIVE, "draw version in m
 static CVAR_DEFINE_AUTO( con_oldfont, "0", 0, "use legacy font from gfx.wad, might be missing or broken" );
 static CVAR_DEFINE_AUTO( con_showcompletion, "1", FCVAR_ARCHIVE, "perform simplified autocompletion while typing" );
 
+// SourceSurge panel console
+static CVAR_DEFINE_AUTO( con_style, "1", FCVAR_ARCHIVE, "console style (0: classic slide-down, 1: floating resizable panel)" );
+static CVAR_DEFINE_AUTO( con_px, "0.06", FCVAR_ARCHIVE, "panel console left edge, fraction of screen width" );
+static CVAR_DEFINE_AUTO( con_py, "0.05", FCVAR_ARCHIVE, "panel console top edge, fraction of screen height" );
+static CVAR_DEFINE_AUTO( con_pw, "0.88", FCVAR_ARCHIVE, "panel console width, fraction of screen width" );
+static CVAR_DEFINE_AUTO( con_ph, "0.62", FCVAR_ARCHIVE, "panel console height, fraction of screen height" );
+static CVAR_DEFINE_AUTO( con_bgcolor, "16 18 24", FCVAR_ARCHIVE, "panel console background color (r g b)" );
+static CVAR_DEFINE_AUTO( con_bgalpha, "0.94", FCVAR_ARCHIVE, "panel console background opacity (0..1)" );
+static CVAR_DEFINE_AUTO( con_bgimage, "", FCVAR_ARCHIVE, "panel console background image path (empty to disable)" );
+static CVAR_DEFINE_AUTO( con_bgimagealpha, "0.25", FCVAR_ARCHIVE, "panel console background image opacity (0..1)" );
+static CVAR_DEFINE_AUTO( con_accent, "86 156 255", FCVAR_ARCHIVE, "panel console accent color (r g b)" );
+static CVAR_DEFINE_AUTO( con_color_info, "214 219 228", FCVAR_ARCHIVE, "panel console normal text color (r g b)" );
+static CVAR_DEFINE_AUTO( con_color_warn, "255 204 77", FCVAR_ARCHIVE, "panel console warning text color (r g b)" );
+static CVAR_DEFINE_AUTO( con_color_error, "255 99 99", FCVAR_ARCHIVE, "panel console error text color (r g b)" );
+static CVAR_DEFINE_AUTO( con_color_cmd, "112 196 255", FCVAR_ARCHIVE, "panel console command echo color (r g b)" );
+
 static int g_codepage = 0;
 
 static qboolean g_messagemode_privileged = true;
@@ -75,6 +91,11 @@ enum
 	CON_BUTTON_SELECT_ALL,
 	CON_BUTTON_COPY,
 	CON_BUTTON_PASTE,
+	CON_BUTTON_LEGACY_COUNT,	// classic console only has the buttons above
+	CON_BUTTON_CLEAR = CON_BUTTON_LEGACY_COUNT,
+	CON_BUTTON_LVL_INFO,
+	CON_BUTTON_LVL_WARN,
+	CON_BUTTON_LVL_ERROR,
 	CON_BUTTON_COUNT
 };
 
@@ -83,7 +104,23 @@ static const char *const con_buttons[CON_BUTTON_COUNT] =
 	"Select all",
 	"Copy",
 	"Paste",
+	"Clear",
+	"Info",
+	"Warn",
+	"Error",
 };
+
+// log levels, used for coloring and filtering
+enum
+{
+	CON_LVL_INFO,
+	CON_LVL_WARN,
+	CON_LVL_ERROR,
+	CON_LVL_CMD,
+	CON_LVL_COUNT
+};
+
+#define CON_LVLMASK_ALL	7	// info | warn | error
 
 typedef struct
 {
@@ -99,7 +136,24 @@ typedef struct con_lineinfo_s
 	size_t		length;
 	double		addtime;		// notify stuff
 	qboolean	wrapped;		// line was cut at console width, text continues on the next line
+	int        level;        // CON_LVL_*
 } con_lineinfo_t;
+
+#define CON_MAXSUGG	256
+#define CON_SUGGROWS	10
+
+typedef struct
+{
+	char     name[64];
+	char     info[96];
+	qboolean cvar;
+} con_sugg_t;
+
+typedef struct
+{
+	wrect_t panel, title, toolbar, filter, log, input;
+	int     input_x;
+} con_layout_t;
 
 typedef struct history_line_s
 {
@@ -176,6 +230,25 @@ typedef struct
 
 	wrect_t buttons[CON_BUTTON_COUNT];
 	int mouse_x, mouse_y;
+
+	// panel console
+	field_t      filter;
+	qboolean     filter_focus;
+	int          levelmask;
+	int          bgimage;
+	qboolean     bgimage_dirty;
+	rgba_t       bgcolor, accent;
+	rgba_t       lvlcolor[CON_LVL_COUNT];
+	con_layout_t lay;
+	wrect_t      sugg_box;
+	int          sugg_first, sugg_rows, sugg_rowh;
+
+	struct
+	{
+		int     mode;
+		int     mx, my;
+		wrect_t start;
+	} drag;
 } console_t;
 
 static console_t		con;
@@ -186,6 +259,78 @@ static void Con_InvalidateFonts( void );
 
 static void Con_LoadHistory( con_history_t *self );
 static void Con_SaveHistory( con_history_t *self );
+
+static con_sugg_t con_sugg[CON_MAXSUGG];
+static int con_sugg_count = 0;
+static int con_sugg_sel = -1;
+
+static void Con_PanelRect( wrect_t *r );
+static void Con_ComputeLayout( int yoff );
+static qboolean Con_PanelKey( int key );
+static void Con_MouseClickPanel( void );
+static void Con_DragUpdate( int x, int y );
+static void Con_UpdateSuggestions( void );
+static void Con_UpdateStyleCvars( qboolean force );
+static qboolean Con_DemoPanelClick( int x, int y );
+static void Con_DemoPanelDrag( int x, int y );
+static void Con_DrawDemoPanel( void );
+static void Con_ClearBg_f( void );
+
+static qboolean Con_NewStyle( void )
+{
+	return con_style.value != 0.0f;
+}
+
+static void Con_Fill( int x, int y, int w, int h, const byte *c, int a )
+{
+	if( w <= 0 || h <= 0 ) return;
+	ref.dllFuncs.FillRGBA( kRenderTransTexture, x, y, w, h, c[0], c[1], c[2], bound( 0, a, 255 ));
+}
+
+static int Con_ClassifyLine( const char *s )
+{
+	while( *s == '\1' || *s == '\2' || *s == '\3' ) s++;
+	while( IsColorString( s )) s += 2;
+
+	if( *s == '>' )
+		return CON_LVL_CMD;
+
+	if( !Q_strnicmp( s, "error", 5 ) || !Q_strnicmp( s, "host_error", 10 ) || !Q_strnicmp( s, "sys_error", 9 ) ||
+		!Q_strnicmp( s, "fatal", 5 ) || !Q_strnicmp( s, "couldn't", 8 ) || !Q_strnicmp( s, "can't", 5 ) ||
+		!Q_strnicmp( s, "cannot", 6 ) || !Q_strnicmp( s, "failed", 6 ))
+		return CON_LVL_ERROR;
+
+	if( !Q_strnicmp( s, "warning", 7 ) || !Q_strnicmp( s, "warn", 4 ))
+		return CON_LVL_WARN;
+
+	return CON_LVL_INFO;
+}
+
+static qboolean Con_LineVisible( const con_lineinfo_t *li )
+{
+	int bit;
+
+	if( !li || !li->start || li->start[0] == '\1' )
+		return false; // notify-only line
+
+	if( !Con_NewStyle( ))
+		return true;
+
+	switch( li->level )
+	{
+	case CON_LVL_WARN:  bit = 2; break;
+	case CON_LVL_ERROR: bit = 4; break;
+	default:            bit = 1; break;
+	}
+
+	if( !FBitSet( con.levelmask, bit ))
+		return false;
+
+	if( con.filter.buffer[0] && !Q_stristr( li->start, con.filter.buffer ))
+		return false;
+
+	return true;
+}
 
 static qboolean Con_HasSelection( void )
 {
@@ -226,6 +371,9 @@ Con_SetColor
 */
 static void Con_SetColor( void )
 {
+	if( Con_NewStyle( ))
+		return; // the panel console uses con_color_info
+
 	if( !FBitSet( con_color.flags, FCVAR_CHANGED ))
 		return;
 
@@ -487,6 +635,12 @@ static void Con_AddLine( const char *line, int length, qboolean newline )
 	con_lineinfo_t *p;
 	if( newline )
 	{
+		int inherit = -1;
+
+		// continuation of a wrapped line keeps its level
+		if( con.lines_count > 0 && CON_LINES_LAST().wrapped )
+			inherit = CON_LINES_LAST().level;
+
 		memcpy( putpos, line, length );
 		putpos[length - 1] = '\0';
 		con.lines_count++;
@@ -496,6 +650,7 @@ static void Con_AddLine( const char *line, int length, qboolean newline )
 		p->length = length;
 		p->addtime = cl.time;
 		p->wrapped = false;
+		p->level = inherit >= 0 ? inherit : Con_ClassifyLine( putpos );
 	}
 	else
 	{
@@ -536,7 +691,7 @@ static void Con_LayoutButtons( const wrect_t *safe )
 	int top = safe->bottom - con.curFont->charHeight * 2;
 
 	// right aligned on the input line
-	for( int i = CON_BUTTON_COUNT - 1; i >= 0; i-- )
+	for( int i = CON_BUTTON_LEGACY_COUNT - 1; i >= 0; i-- )
 	{
 		wrect_t *rc = &con.buttons[i];
 		int width;
@@ -569,17 +724,30 @@ static void Con_CheckResize( void )
 	Con_GetSafeArea( refState.height, &safe );
 
 	int width = (( safe.right - safe.left ) / charWidth ) - 2;
-	if( !ref.initialized ) width = (640 / 5);
 
-	// don't let typed text go under the buttons
-	int buttons = 0;
-	if( con.curFont )
+	if( Con_NewStyle( ) && ref.initialized )
 	{
-		Con_LayoutButtons( &safe );
-		buttons = ( safe.right - con.buttons[0].left ) / charWidth;
+		wrect_t pr;
+		Con_PanelRect( &pr );
+		width = (( pr.right - pr.left ) / charWidth ) - 6;
 	}
 
-	con.input.widthInChars = width - buttons;
+	if( !ref.initialized ) width = (640 / 5);
+
+	if( !Con_NewStyle( ))
+	{
+		// don't let typed text go under the buttons
+		int buttons = 0;
+		if( con.curFont )
+		{
+			Con_LayoutButtons( &safe );
+			buttons = ( safe.right - con.buttons[0].left ) / charWidth;
+		}
+
+		con.input.widthInChars = width - buttons;
+	}
+	else if( con.input.widthInChars <= 0 )
+		con.input.widthInChars = width;
 
 	if( width == con.linewidth )
 		return;
@@ -897,6 +1065,21 @@ void Con_Init( void )
 	Cvar_RegisterVariable( &scr_drawversion );
 	Cvar_RegisterVariable( &con_oldfont );
 	Cvar_RegisterVariable( &con_showcompletion );
+	Cvar_RegisterVariable( &con_style );
+	Cvar_RegisterVariable( &con_px );
+	Cvar_RegisterVariable( &con_py );
+	Cvar_RegisterVariable( &con_pw );
+	Cvar_RegisterVariable( &con_ph );
+	Cvar_RegisterVariable( &con_bgcolor );
+	Cvar_RegisterVariable( &con_bgalpha );
+	Cmd_AddCommand( "con_clearbg", Con_ClearBg_f, "toggle a fully transparent console background" );
+	Cvar_RegisterVariable( &con_bgimage );
+	Cvar_RegisterVariable( &con_bgimagealpha );
+	Cvar_RegisterVariable( &con_accent );
+	Cvar_RegisterVariable( &con_color_info );
+	Cvar_RegisterVariable( &con_color_warn );
+	Cvar_RegisterVariable( &con_color_error );
+	Cvar_RegisterVariable( &con_color_cmd );
 
 	// init the console buffer
 	con.bufsize = CON_TEXTSIZE;
@@ -905,6 +1088,10 @@ void Con_Init( void )
 	con.lines = (con_lineinfo_t *)Z_Calloc( con.maxlines * sizeof( *con.lines ));
 	con.lines_first = con.lines_count = 0;
 	con.num_times = CON_TIMES; // default as 4
+	con.levelmask = CON_LVLMASK_ALL;
+	con.bgimage_dirty = true;
+	Con_ClearField( &con.filter );
+	Con_UpdateStyleCvars( true );
 
 	Con_CheckResize();
 
@@ -1589,6 +1776,12 @@ CONSOLE LINE EDITING
 */
 static void Con_InputCompletion( void )
 {
+	if( Con_NewStyle( ))
+	{
+		Con_UpdateSuggestions();
+		return;
+	}
+
 	if( !con_showcompletion.value )
 		return;
 
@@ -1664,9 +1857,9 @@ static qboolean Con_TextAt( int x, int y, int *line, int *offset )
 	int top = con.draw_y;
 
 	// walk up the same way as Con_DrawSolidConsole, notify-only lines aren't drawn
-	while( i > con.draw_firstline && ( y < top || CON_LINES( i ).start[0] == '\1' ))
+	while( i > con.draw_firstline && ( y < top || !Con_LineVisible( &CON_LINES( i ))))
 	{
-		if( CON_LINES( i ).start[0] != '\1' )
+		if( Con_LineVisible( &CON_LINES( i )))
 			top -= con.curFont->charHeight;
 		i--;
 	}
@@ -1734,7 +1927,7 @@ static void Con_CopySelection( void )
 	{
 		const con_lineinfo_t *li = &CON_LINES( i );
 
-		if( li->start[0] == '\1' || !Con_SelectionRange( i, &from, &to ))
+		if( !Con_LineVisible( li ) || !Con_SelectionRange( i, &from, &to ))
 			continue;
 
 		for( int j = from; j < to; j++ )
@@ -1791,7 +1984,9 @@ Con_ButtonAt
 */
 static int Con_ButtonAt( int x, int y )
 {
-	for( int i = 0; i < CON_BUTTON_COUNT; i++ )
+	const int count = Con_NewStyle( ) ? CON_BUTTON_COUNT : CON_BUTTON_LEGACY_COUNT;
+
+	for( int i = 0; i < count; i++ )
 	{
 		const wrect_t *rc = &con.buttons[i];
 
@@ -1824,6 +2019,14 @@ void Con_MouseMove( int x, int y )
 	con.mouse_x = x;
 	con.mouse_y = y;
 
+	Con_DemoPanelDrag( x, y );
+
+	if( Con_NewStyle( ) && con.drag.mode )
+	{
+		Con_DragUpdate( x, y );
+		return;
+	}
+
 	if( !con.sel.dragging )
 		return;
 
@@ -1841,6 +2044,12 @@ Con_MouseClick
 */
 static void Con_MouseClick( void )
 {
+	if( Con_NewStyle( ))
+	{
+		Con_MouseClickPanel();
+		return;
+	}
+
 	switch( Con_ButtonAt( con.mouse_x, con.mouse_y ))
 	{
 	case CON_BUTTON_SELECT_ALL:
@@ -1874,6 +2083,9 @@ Handles history and console scrollback
 */
 void Key_Console( int key )
 {
+	if( Con_NewStyle( ) && Con_PanelKey( key ))
+		return;
+
 	// exit the console by pressing MINUS on NSwitch
 	// or both Back(Select)/Start buttons for everyone else
 	if( key == K_BACK_BUTTON || key == K_START_BUTTON || key == K_ESCAPE )
@@ -1945,6 +2157,7 @@ void Key_Console( int key )
 	{
 		Con_HistoryUp( &con.history, &con.input );
 		Con_InputCompletion();
+		con_sugg_count = 0, con_sugg_sel = -1; // don't pop the list while browsing history
 		return;
 	}
 
@@ -1952,6 +2165,7 @@ void Key_Console( int key )
 	{
 		Con_HistoryDown( &con.history, &con.input );
 		Con_InputCompletion();
+		con_sugg_count = 0, con_sugg_sel = -1;
 		return;
 	}
 
@@ -2104,7 +2318,7 @@ static void Con_DrawButtons( const wrect_t *safe )
 
 	Con_LayoutButtons( safe );
 
-	for( int i = 0; i < CON_BUTTON_COUNT; i++ )
+	for( int i = 0; i < CON_BUTTON_LEGACY_COUNT; i++ )
 	{
 		const wrect_t *rc = &con.buttons[i];
 		rgba_t color;
@@ -2261,17 +2475,37 @@ If alpha is 0, the line is not drawn, but still wrapped and its height
 returned.
 ================
 */
-static int Con_DrawConsoleLine( const wrect_t *safe, int y, int lineno )
+static int Con_DrawConsoleLine( const wrect_t *area, int y, int lineno, int topLimit, int maxwidth )
 {
 	con_lineinfo_t	*li = &CON_LINES( lineno );
 
-	if( !li || !li->start || *li->start == '\1' )
-		return 0;	// this string will be shown only at notify
+	if( !li || !Con_LineVisible( li ))
+		return 0;	// shown only at notify, or filtered out
 
-	if( y >= safe->top + con.curFont->charHeight )
+	if( y >= topLimit )
 	{
-		float x = safe->left + con.curFont->charWidths[' '];
+		float x = area->left + con.curFont->charWidths[' '];
+		const byte *color = g_color_table[7];
+		const char *text = li->start;
+		char buf[MAX_PRINT_MSG];
 		int from, to;
+
+		if( maxwidth > 0 )
+		{
+			color = con.lvlcolor[bound( 0, li->level, CON_LVL_COUNT - 1 )];
+
+			// faint tint behind warnings and errors
+			if( li->level == CON_LVL_WARN || li->level == CON_LVL_ERROR )
+				Con_Fill( area->left, y, area->right - area->left, con.curFont->charHeight, color, 22 );
+
+			// text wrapped for a wider panel, cut it instead of drawing outside
+			if( Con_LineWidth( text, Q_strlen( text )) > maxwidth )
+			{
+				Q_strncpy( buf, text, sizeof( buf ));
+				buf[Con_LineOffsetAt( buf, maxwidth )] = '\0';
+				text = buf;
+			}
+		}
 
 		if( Con_SelectionRange( lineno, &from, &to ) && from < to )
 		{
@@ -2281,7 +2515,7 @@ static int Con_DrawConsoleLine( const wrect_t *safe, int y, int lineno )
 			ref.dllFuncs.FillRGBA( kRenderTransTexture, x + x1, y, x2 - x1, con.curFont->charHeight, 60, 100, 180, 160 );
 		}
 
-		CL_DrawString( x, y, li->start, g_color_table[7], con.curFont, FONT_DRAW_UTF8 );
+		CL_DrawString( x, y, text, color, con.curFont, FONT_DRAW_UTF8 );
 	}
 
 	return con.curFont->charHeight;
@@ -2305,6 +2539,10 @@ static void Con_LastVisibleLine( int *lastline )
 	// now count until we saw con_backscroll actual lines
 	for( int i = CON_LINES_COUNT - 1; i >= 0; i-- )
 	{
+		// filtered out lines don't take any space
+		if( !Con_LineVisible( &CON_LINES( i )))
+			continue;
+
 		// line is the last visible line?
 		*lastline = i;
 
@@ -2315,7 +2553,7 @@ static void Con_LastVisibleLine( int *lastline )
 	}
 
 	// if we get here, no line was on screen - scroll so that one line is visible then.
-	con.backscroll = lines_seen - 1;
+	con.backscroll = Q_max( 0, lines_seen - 1 );
 }
 
 /*
@@ -2325,7 +2563,7 @@ Con_DrawConsole
 Draws the console with the solid background
 ================
 */
-static void Con_DrawSolidConsole( int lines )
+static void Con_DrawClassicConsole( int lines )
 {
 	int	x, y;
 	float	fraction;
@@ -2396,7 +2634,7 @@ static void Con_DrawSolidConsole( int lines )
 
 		while( 1 )
 		{
-			y -= Con_DrawConsoleLine( &safe, y, x );
+			y -= Con_DrawConsoleLine( &safe, y, x, safe.top + con.curFont->charHeight, 0 );
 
 			// top of console buffer or console window
 			if( x == 0 || y < safe.top + con.curFont->charHeight )
@@ -2415,6 +2653,1462 @@ static void Con_DrawSolidConsole( int lines )
 	SCR_DrawFPS( Q_max( y, 4 )); // to avoid to hide fps counter
 
 	ref.dllFuncs.Color4ub( 255, 255, 255, 255 );
+}
+
+/*
+=============================================================================
+
+PANEL CONSOLE (SourceSurge)
+
+Floating, resizable console window with colored log levels, a filter bar,
+a command / cvar suggestion list and customizable colors / background.
+
+=============================================================================
+*/
+#define CON_DRAG_MOVE	BIT( 0 )
+#define CON_DRAG_L	BIT( 1 )
+#define CON_DRAG_R	BIT( 2 )
+#define CON_DRAG_T	BIT( 3 )
+#define CON_DRAG_B	BIT( 4 )
+#define CON_GRIP	6
+
+static void Con_SetRect( wrect_t *r, int l, int t, int rr, int b )
+{
+	r->left = l;
+	r->top = t;
+	r->right = rr;
+	r->bottom = b;
+}
+
+static qboolean Con_PointIn( const wrect_t *r, int x, int y )
+{
+	return x >= r->left && x < r->right && y >= r->top && y < r->bottom;
+}
+
+static void Con_ShiftColor( rgba_t dst, const byte *src, int delta )
+{
+	for( int i = 0; i < 3; i++ )
+		dst[i] = bound( 0, src[i] + delta, 255 );
+	dst[3] = 255;
+}
+
+static void Con_ParseColor( convar_t *cv, rgba_t dst )
+{
+	int c[3] = { 255, 255, 255 };
+	int n = sscanf( cv->string, "%i %i %i", &c[0], &c[1], &c[2] );
+
+	if( n == 1 )
+	{
+		c[1] = c[2] = c[0];
+	}
+	else if( n != 3 )
+	{
+		// garbage, go back to the default
+		Cvar_DirectSet( cv, cv->def_string );
+		sscanf( cv->def_string, "%i %i %i", &c[0], &c[1], &c[2] );
+	}
+
+	MakeRGBA( dst, bound( 0, c[0], 255 ), bound( 0, c[1], 255 ), bound( 0, c[2], 255 ), 255 );
+}
+
+/*
+================
+Con_UpdateStyleCvars
+
+Re-reads the color / image cvars when they change
+================
+*/
+static void Con_UpdateStyleCvars( qboolean force )
+{
+	struct { convar_t *cv; byte *dst; } colors[] =
+	{
+		{ &con_bgcolor,      con.bgcolor },
+		{ &con_accent,       con.accent },
+		{ &con_color_info,   con.lvlcolor[CON_LVL_INFO] },
+		{ &con_color_warn,   con.lvlcolor[CON_LVL_WARN] },
+		{ &con_color_error,  con.lvlcolor[CON_LVL_ERROR] },
+		{ &con_color_cmd,    con.lvlcolor[CON_LVL_CMD] },
+	};
+
+	for( int i = 0; i < ARRAYSIZE( colors ); i++ )
+	{
+		if( force || FBitSet( colors[i].cv->flags, FCVAR_CHANGED ))
+		{
+			Con_ParseColor( colors[i].cv, colors[i].dst );
+			ClearBits( colors[i].cv->flags, FCVAR_CHANGED );
+		}
+	}
+
+	if( FBitSet( con_bgimage.flags, FCVAR_CHANGED ))
+	{
+		con.bgimage_dirty = true;
+		ClearBits( con_bgimage.flags, FCVAR_CHANGED );
+	}
+
+	if( FBitSet( con_style.flags, FCVAR_CHANGED ))
+	{
+		// going back to the classic console, let it pick its own color again
+		if( !Con_NewStyle( ))
+			SetBits( con_color.flags, FCVAR_CHANGED );
+		ClearBits( con_style.flags, FCVAR_CHANGED );
+	}
+
+	if( con.bgimage_dirty && ref.initialized )
+	{
+		con.bgimage = 0;
+
+		if( con_bgimage.string[0] )
+		{
+			int tex = ref.dllFuncs.GL_LoadTexture( con_bgimage.string, NULL, 0, TF_IMAGE );
+
+			if( tex && tex != R_GetBuiltinTexture( REF_DEFAULT_TEXTURE ))
+				con.bgimage = tex;
+			else Con_Printf( S_WARN "con_bgimage: can't load %s\n", con_bgimage.string );
+		}
+
+		con.bgimage_dirty = false;
+	}
+
+	// inline ^7 resets to the normal text color of the panel
+	if( Con_NewStyle( ))
+		memcpy( g_color_table[7], con.lvlcolor[CON_LVL_INFO], sizeof( rgba_t ));
+}
+
+/*
+================
+Con_PanelRect
+
+Panel position and size in screen pixels, clamped to the screen
+================
+*/
+static void Con_PanelRect( wrect_t *r )
+{
+	wrect_t safe;
+	int cw = 8, ch = 16;
+
+	Con_GetSafeArea( refState.height, &safe );
+
+	if( con.curFont )
+	{
+		cw = Q_max( con.curFont->charWidths['O'], 4 );
+		ch = con.curFont->charHeight;
+	}
+
+	int sw = safe.right - safe.left;
+	int sh = safe.bottom - safe.top;
+	int w = Q_min( Q_max( (int)( con_pw.value * refState.width ), cw * 72 ), sw );
+	int h = Q_min( Q_max( (int)( con_ph.value * refState.height ), ch * 14 ), sh );
+	int x = bound( safe.left, (int)( con_px.value * refState.width ), safe.right - w );
+	int y = bound( safe.top, (int)( con_py.value * refState.height ), safe.bottom - h );
+
+	Con_SetRect( r, x, y, x + w, y + h );
+}
+
+/*
+================
+Con_ComputeLayout
+
+Places every part of the panel, yoff is the slide animation offset
+================
+*/
+static void Con_ComputeLayout( int yoff )
+{
+	con_layout_t *L = &con.lay;
+	int ch = con.curFont->charHeight;
+	int pad = con.curFont->charWidths[' '];
+	int cw = Q_max( con.curFont->charWidths['O'] - 1, 1 );
+	int rowh = ch + 8;
+	wrect_t p;
+
+	Con_PanelRect( &p );
+	Con_SetRect( &L->panel, p.left, p.top + yoff, p.right, p.bottom + yoff );
+	p = L->panel;
+
+	Con_SetRect( &L->title, p.left, p.top, p.right, p.top + rowh );
+	Con_SetRect( &L->toolbar, p.left, L->title.bottom, p.right, L->title.bottom + rowh );
+	Con_SetRect( &L->input, p.left + 1, p.bottom - rowh - 1, p.right - 1, p.bottom - 1 );
+	Con_SetRect( &L->log, p.left + 1, L->toolbar.bottom, p.right - 1, L->input.top );
+
+	// toolbar buttons are right aligned
+	int right = L->toolbar.right - pad - 3;
+	for( int i = CON_BUTTON_COUNT - 1; i >= 0; i-- )
+	{
+		wrect_t *rc = &con.buttons[i];
+		int width;
+
+		CL_DrawStringLen( con.curFont, con_buttons[i], &width, NULL, 0 );
+		Con_SetRect( rc, right - width - pad * 2, L->toolbar.top + 3, right, L->toolbar.bottom - 3 );
+		right = rc->left - 3;
+	}
+
+	Con_SetRect( &L->filter, L->toolbar.left + pad, L->toolbar.top + 3,
+		Q_max( L->toolbar.left + pad * 8, con.buttons[0].left - pad * 2 ), L->toolbar.bottom - 3 );
+
+	L->input_x = L->input.left + pad + con.curFont->charWidths['>'] + pad;
+	con.input.widthInChars = Q_max( 1, ( L->input.right - L->input_x - pad ) / cw );
+	con.filter.widthInChars = Q_max( 1, ( L->filter.right - L->filter.left - pad * 2 ) / cw );
+}
+
+/*
+=============================================================================
+
+SUGGESTIONS
+
+=============================================================================
+*/
+typedef struct
+{
+	const char *prefix;
+	size_t      len;
+	int         count;
+	int         kind; // 0 - cvar, 1 - command / alias
+} con_suggctx_t;
+
+static void Con_SuggCallback( const char *key, const void *value, const void *desc, void *ptr )
+{
+	con_suggctx_t *ctx = (con_suggctx_t *)ptr;
+	con_sugg_t *s;
+
+	if( !key || key[0] == '@' || ctx->count >= CON_MAXSUGG )
+		return;
+
+	if( Q_strnicmp( key, ctx->prefix, ctx->len ))
+		return;
+
+	s = &con_sugg[ctx->count++];
+	Q_strncpy( s->name, key, sizeof( s->name ));
+	s->cvar = ctx->kind == 0;
+
+	if( ctx->kind == 0 )
+		Q_snprintf( s->info, sizeof( s->info ), "\"%s\"", value ? (const char *)value : "" );
+	else if( desc )
+		Q_strncpy( s->info, (const char *)desc, sizeof( s->info ));
+	else Q_snprintf( s->info, sizeof( s->info ), "alias: %s", value ? (const char *)value : "" );
+}
+
+static int Con_SuggCompare( const void *a, const void *b )
+{
+	return Q_stricmp( ((const con_sugg_t *)a)->name, ((const con_sugg_t *)b)->name );
+}
+
+static void Con_UpdateSuggestions( void )
+{
+	const char *s = con.input.buffer;
+	con_suggctx_t ctx;
+
+	con_sugg_count = 0;
+	con_sugg_sel = -1;
+
+	while( *s == '\\' || *s == '/' )
+		s++;
+
+	// only complete the first word, arguments are handled by the old completion on tab
+	if( !*s || Q_strchr( s, ' ' ) || Q_strchr( s, '\t' ))
+		return;
+
+	ctx.prefix = s;
+	ctx.len = Q_strlen( s );
+	ctx.count = 0;
+	ctx.kind = 0;
+	Cvar_LookupVars( 0, NULL, &ctx, Con_SuggCallback );
+	ctx.kind = 1;
+	Cmd_LookupCmds( NULL, &ctx, Con_SuggCallback );
+
+	con_sugg_count = ctx.count;
+	qsort( con_sugg, con_sugg_count, sizeof( con_sugg[0] ), Con_SuggCompare );
+}
+
+static void Con_SuggAccept( int idx )
+{
+	char buf[MAX_STRING];
+
+	if( idx < 0 || idx >= con_sugg_count )
+		return;
+
+	Q_snprintf( buf, sizeof( buf ), "%s ", con_sugg[idx].name );
+	Field_Set( &con.input, buf );
+	Field_GoTo( &con.input, Q_strlen( buf ));
+	con_sugg_count = 0;
+	con_sugg_sel = -1;
+}
+
+static void Con_SuggTab( void )
+{
+	const char *typed = con.input.buffer;
+	int common, typedlen;
+
+	if( con_sugg_sel >= 0 )
+	{
+		Con_SuggAccept( con_sugg_sel );
+		return;
+	}
+
+	if( con_sugg_count == 1 )
+	{
+		Con_SuggAccept( 0 );
+		return;
+	}
+
+	// first tab completes the part all matches have in common
+	while( *typed == '\\' || *typed == '/' )
+		typed++;
+	typedlen = Q_strlen( typed );
+
+	common = Q_strlen( con_sugg[0].name );
+	for( int i = 1; i < con_sugg_count && common > 0; i++ )
+	{
+		while( common > 0 && Q_strnicmp( con_sugg[0].name, con_sugg[i].name, common ))
+			common--;
+	}
+
+	if( common > typedlen )
+	{
+		char buf[MAX_STRING];
+
+		Q_strncpy( buf, con_sugg[0].name, Q_min( common + 1, (int)sizeof( buf )));
+		Field_Set( &con.input, buf );
+		Field_GoTo( &con.input, Q_strlen( buf ));
+		Con_UpdateSuggestions();
+		return;
+	}
+
+	// nothing more to complete, start walking the list
+	con_sugg_sel = 0;
+}
+
+/*
+=============================================================================
+
+MOUSE / KEYBOARD
+
+=============================================================================
+*/
+static void Con_DragUpdate( int x, int y )
+{
+	wrect_t safe;
+	int cw = 8, ch = 16;
+
+	if( !Key_IsDown( K_MOUSE1 ))
+	{
+		con.drag.mode = 0;
+		return;
+	}
+
+	Con_GetSafeArea( refState.height, &safe );
+
+	if( con.curFont )
+	{
+		cw = Q_max( con.curFont->charWidths['O'], 4 );
+		ch = con.curFont->charHeight;
+	}
+
+	int minw = cw * 72, minh = ch * 14;
+	int dx = x - con.drag.mx, dy = y - con.drag.my;
+	int l = con.drag.start.left, t = con.drag.start.top;
+	int r = con.drag.start.right, b = con.drag.start.bottom;
+
+	if( FBitSet( con.drag.mode, CON_DRAG_MOVE ))
+	{
+		int w = r - l, h = b - t;
+
+		l = bound( safe.left, l + dx, safe.right - w );
+		t = bound( safe.top, t + dy, safe.bottom - h );
+		r = l + w;
+		b = t + h;
+	}
+	else
+	{
+		if( FBitSet( con.drag.mode, CON_DRAG_L )) l = bound( safe.left, l + dx, r - minw );
+		if( FBitSet( con.drag.mode, CON_DRAG_R )) r = bound( l + minw, r + dx, safe.right );
+		if( FBitSet( con.drag.mode, CON_DRAG_T )) t = bound( safe.top, t + dy, b - minh );
+		if( FBitSet( con.drag.mode, CON_DRAG_B )) b = bound( t + minh, b + dy, safe.bottom );
+	}
+
+	Cvar_DirectSetValue( &con_px, (float)l / refState.width );
+	Cvar_DirectSetValue( &con_py, (float)t / refState.height );
+	Cvar_DirectSetValue( &con_pw, (float)( r - l ) / refState.width );
+	Cvar_DirectSetValue( &con_ph, (float)( b - t ) / refState.height );
+}
+
+static void Con_MouseClickPanel( void )
+{
+	const con_layout_t *L = &con.lay;
+	int x = con.mouse_x, y = con.mouse_y;
+	int mode = 0;
+
+	if( !con.curFont )
+		return;
+
+	// the suggestion list is on top of everything
+	if( con_sugg_count > 0 && con.sugg_rows > 0 && Con_PointIn( &con.sugg_box, x, y ))
+	{
+		int row = ( y - con.sugg_box.top - 2 ) / Q_max( con.sugg_rowh, 1 );
+
+		if( row >= 0 && row < con.sugg_rows )
+			Con_SuggAccept( con.sugg_first + row );
+		return;
+	}
+
+	// the demo panel under the console
+	if( Con_DemoPanelClick( x, y ))
+		return;
+
+	// outside of the window
+	if( x < L->panel.left - 3 || x > L->panel.right + 3 || y < L->panel.top - 3 || y > L->panel.bottom + 3 )
+	{
+		con.filter_focus = false;
+		Con_ClearSelection();
+		return;
+	}
+
+	// edges and corners resize the window
+	if( x < L->panel.left + CON_GRIP ) mode |= CON_DRAG_L;
+	else if( x > L->panel.right - CON_GRIP ) mode |= CON_DRAG_R;
+	if( y < L->panel.top + CON_GRIP ) mode |= CON_DRAG_T;
+	else if( y > L->panel.bottom - CON_GRIP ) mode |= CON_DRAG_B;
+
+	if( mode )
+	{
+		con.drag.mode = mode;
+		con.drag.mx = x;
+		con.drag.my = y;
+		Con_PanelRect( &con.drag.start );
+		return;
+	}
+
+	// toolbar buttons
+	for( int i = 0; i < CON_BUTTON_COUNT; i++ )
+	{
+		if( !Con_PointIn( &con.buttons[i], x, y ))
+			continue;
+
+		con.filter_focus = false;
+
+		switch( i )
+		{
+		case CON_BUTTON_SELECT_ALL:
+			Con_SelectAll();
+			break;
+		case CON_BUTTON_COPY:
+			Con_CopySelection();
+			break;
+		case CON_BUTTON_PASTE:
+			Field_Paste( &con.input );
+			Con_InputCompletion();
+			break;
+		case CON_BUTTON_CLEAR:
+			Con_Clear_f();
+			break;
+		default:
+			con.levelmask ^= 1 << ( i - CON_BUTTON_LVL_INFO );
+			con.backscroll = 0;
+			Con_ClearSelection();
+			break;
+		}
+
+		return;
+	}
+
+	// filter box
+	if( Con_PointIn( &L->filter, x, y ))
+	{
+		con.filter_focus = true;
+		return;
+	}
+
+	con.filter_focus = false;
+
+	// title bar moves the window
+	if( Con_PointIn( &L->title, x, y ))
+	{
+		con.drag.mode = CON_DRAG_MOVE;
+		con.drag.mx = x;
+		con.drag.my = y;
+		Con_PanelRect( &con.drag.start );
+		return;
+	}
+
+	// text selection
+	Con_ClearSelection();
+
+	if( Con_PointIn( &L->log, x, y ) && Con_TextAt( x, y, &con.sel.anchor_line, &con.sel.anchor_offset ))
+	{
+		con.sel.caret_line = con.sel.anchor_line;
+		con.sel.caret_offset = con.sel.anchor_offset;
+		con.sel.dragging = true;
+	}
+}
+
+/*
+================
+Con_PanelKey
+
+Returns true if the key was consumed, otherwise the old handler runs
+================
+*/
+static qboolean Con_PanelKey( int key )
+{
+	int pagelines = 8;
+
+	if( con.curFont )
+		pagelines = Q_max( 2, ( con.lay.log.bottom - con.lay.log.top ) / Q_max( con.curFont->charHeight, 1 ) - 2 );
+
+	if( key == K_MOUSE1 )
+		return false;
+
+	if( key == 'f' && Key_IsDown( K_CTRL ))
+	{
+		con.filter_focus = true;
+		return true;
+	}
+
+	if( key == K_PGUP )
+	{
+		Con_PageUp( pagelines );
+		return true;
+	}
+
+	if( key == K_PGDN )
+	{
+		Con_PageDown( pagelines );
+		return true;
+	}
+
+	if( con.filter_focus )
+	{
+		if( key == K_MWHEELUP || key == K_MWHEELDOWN )
+			return false;
+
+		if( key == K_ESCAPE || key == K_ENTER || key == K_KP_ENTER || key == K_TAB )
+		{
+			con.filter_focus = false;
+			return true;
+		}
+
+		Field_KeyDownEvent( &con.filter, key );
+		con.backscroll = 0;
+		return true;
+	}
+
+	if( con_sugg_count > 0 )
+	{
+		if( key == K_ESCAPE )
+		{
+			con_sugg_count = 0;
+			con_sugg_sel = -1;
+			return true;
+		}
+
+		if( key == K_TAB )
+		{
+			Con_SuggTab();
+			return true;
+		}
+
+		if( key == K_DOWNARROW )
+		{
+			con_sugg_sel = ( con_sugg_sel + 1 ) % con_sugg_count;
+			return true;
+		}
+
+		if( key == K_UPARROW )
+		{
+			con_sugg_sel = con_sugg_sel <= 0 ? con_sugg_count - 1 : con_sugg_sel - 1;
+			return true;
+		}
+
+		if(( key == K_ENTER || key == K_KP_ENTER ) && con_sugg_sel >= 0 )
+		{
+			Con_SuggAccept( con_sugg_sel );
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+=============================================================================
+
+DRAWING
+
+=============================================================================
+*/
+/*
+=============================================================================
+
+DEMO PANEL
+
+a second window under the console, shown while a demo is playing.
+every button just runs a command from cl_demo.c, so the console shows the output
+immediate mode: the same layout code runs twice, once to measure and once to draw
+
+=============================================================================
+*/
+#define DP_MAXWIDGETS	96
+
+enum
+{
+	DPW_BUTTON,
+	DPW_SLIDER,
+	DPW_SEEK,
+};
+
+typedef struct
+{
+	wrect_t	r;
+	int	type;
+	char	cmd[64];	// button: command line, slider: cvar name
+	float	min, max, step;
+} dpwidget_t;
+
+static struct
+{
+	dpwidget_t	w[DP_MAXWIDGETS];
+	int		count;
+	int		drag;		// widget being dragged, -1 = none
+	int		tab;		// 0 playback, 1 camera, 2 render, 3 players
+	float		seekfrac;
+	wrect_t		box;
+	qboolean	visible;
+	demopanel_state_t st;
+
+	// layout
+	qboolean	draw;		// false = measuring pass
+	qboolean	started;
+	int		ox, oy;		// panel origin (second pass)
+	int		left, right;
+	int		cx, cy;
+	int		rowh, pad, ch, cw, labw;
+	char		hint[96];
+} dp = { .drag = -1 };
+
+static int DP_TextWidth( const char *s )
+{
+	int w = 0;
+
+	CL_DrawStringLen( con.curFont, s, &w, NULL, 0 );
+	return w;
+}
+
+static void DP_Text( int x, int y, const char *s, const byte *color, int a )
+{
+	rgba_t c;
+
+	c[0] = color[0];
+	c[1] = color[1];
+	c[2] = color[2];
+	c[3] = bound( 0, a, 255 );
+	CL_DrawString( x, y, s, c, con.curFont, 0 );
+}
+
+static void DP_Row( const char *label )
+{
+	if( dp.started )
+		dp.cy += dp.rowh + 2;
+
+	dp.started = true;
+	dp.cx = dp.left + dp.labw;
+
+	if( dp.draw )
+		DP_Text( dp.ox + dp.left, dp.oy + dp.cy + 4, label, con.lvlcolor[CON_LVL_INFO], 120 );
+}
+
+static void DP_Wrap( int width )
+{
+	if( dp.cx + width > dp.right && dp.cx > dp.left + dp.labw )
+	{
+		dp.cy += dp.rowh + 2;
+		dp.cx = dp.left + dp.labw;
+	}
+}
+
+static dpwidget_t *DP_AddWidget( const wrect_t *r, int type, const char *cmd )
+{
+	dpwidget_t *w;
+
+	if( dp.count >= DP_MAXWIDGETS )
+		return NULL;
+
+	w = &dp.w[dp.count++];
+	w->r = *r;
+	w->type = type;
+	w->min = w->max = w->step = 0.0f;
+	Q_strncpy( w->cmd, cmd, sizeof( w->cmd ));
+
+	return w;
+}
+
+static void DP_Button( const char *label, const char *cmd, qboolean active )
+{
+	int w = DP_TextWidth( label ) + dp.pad * 2;
+	wrect_t r;
+
+	DP_Wrap( w );
+	Con_SetRect( &r, dp.ox + dp.cx, dp.oy + dp.cy + 2, dp.ox + dp.cx + w, dp.oy + dp.cy + dp.rowh - 2 );
+
+	if( dp.draw )
+	{
+		qboolean hot = Con_PointIn( &r, con.mouse_x, con.mouse_y );
+		rgba_t dim = { 150, 156, 168, 255 };
+
+		if( active )
+		{
+			Con_Fill( r.left, r.top, w, r.bottom - r.top, con.accent, hot ? 130 : 95 );
+			DP_Text( r.left + dp.pad, r.top + ( r.bottom - r.top - dp.ch ) / 2, label, con.lvlcolor[CON_LVL_INFO], 255 );
+		}
+		else
+		{
+			Con_Fill( r.left, r.top, w, r.bottom - r.top, con.lvlcolor[CON_LVL_INFO], hot ? 46 : 18 );
+			DP_Text( r.left + dp.pad, r.top + ( r.bottom - r.top - dp.ch ) / 2, label, hot ? con.lvlcolor[CON_LVL_INFO] : dim, 255 );
+		}
+
+		if( hot && cmd[0] != '@' ) Q_strncpy( dp.hint, cmd, sizeof( dp.hint ));
+		DP_AddWidget( &r, DPW_BUTTON, cmd );
+	}
+
+	dp.cx += w + 4;
+}
+
+static void DP_Slider( const char *label, const char *cvar, float min, float max, float step )
+{
+	int w = dp.cw * 26;
+	wrect_t r;
+
+	DP_Wrap( w );
+	Con_SetRect( &r, dp.ox + dp.cx, dp.oy + dp.cy + 2, dp.ox + dp.cx + w, dp.oy + dp.cy + dp.rowh - 2 );
+
+	if( dp.draw )
+	{
+		float v = CL_DemoCvarGet( cvar );
+		float frac = max > min ? bound( 0.0f, ( v - min ) / ( max - min ), 1.0f ) : 0.0f;
+		qboolean hot = Con_PointIn( &r, con.mouse_x, con.mouse_y );
+		dpwidget_t *wd;
+
+		Con_Fill( r.left, r.top, w, r.bottom - r.top, con.lvlcolor[CON_LVL_INFO], hot ? 46 : 22 );
+		Con_Fill( r.left, r.top, (int)( w * frac ), r.bottom - r.top, con.accent, 90 );
+		DP_Text( r.left + dp.pad, r.top + ( r.bottom - r.top - dp.ch ) / 2, va( "%s %g", label, v ), con.lvlcolor[CON_LVL_INFO], 255 );
+
+		if( hot ) Q_snprintf( dp.hint, sizeof( dp.hint ), "%s (drag)", cvar );
+
+		wd = DP_AddWidget( &r, DPW_SLIDER, cvar );
+		if( wd )
+		{
+			wd->min = min;
+			wd->max = max;
+			wd->step = step;
+		}
+	}
+
+	dp.cx += w + 4;
+}
+
+static void DP_SeekBar( void )
+{
+	const demopanel_state_t *s = &dp.st;
+	int w = dp.right - dp.cx;
+	wrect_t r;
+
+	Con_SetRect( &r, dp.ox + dp.cx, dp.oy + dp.cy + 2, dp.ox + dp.cx + w, dp.oy + dp.cy + dp.rowh - 2 );
+
+	if( dp.draw )
+	{
+		qboolean dragging = dp.drag >= 0 && dp.w[dp.drag].type == DPW_SEEK;
+		float len = Q_max( s->length, 0.001f );
+		float t = dragging ? dp.seekfrac * len : s->time;
+		float frac = bound( 0.0f, t / len, 1.0f );
+		qboolean hot = Con_PointIn( &r, con.mouse_x, con.mouse_y );
+		rgba_t yellow = { 255, 220, 80, 255 };
+
+		Con_Fill( r.left, r.top, w, r.bottom - r.top, con.lvlcolor[CON_LVL_INFO], hot ? 46 : 22 );
+		Con_Fill( r.left, r.top, (int)( w * frac ), r.bottom - r.top, con.accent, dragging ? 140 : 90 );
+
+		if( s->loop_b > s->loop_a )
+		{
+			int ax = r.left + (int)( w * bound( 0.0f, s->loop_a / len, 1.0f ));
+			int bx = r.left + (int)( w * bound( 0.0f, s->loop_b / len, 1.0f ));
+
+			Con_Fill( ax, r.top, bx - ax, 2, yellow, s->loop ? 230 : 110 );
+			Con_Fill( ax, r.top, 1, r.bottom - r.top, yellow, 200 );
+			Con_Fill( bx, r.top, 1, r.bottom - r.top, yellow, 200 );
+		}
+
+		DP_Text( r.left + dp.pad, r.top + ( r.bottom - r.top - dp.ch ) / 2,
+			va( "%.1f / %.1f s%s", t, s->length, dragging ? "  (release to seek)" : "" ), con.lvlcolor[CON_LVL_INFO], 255 );
+
+		if( hot ) Q_strncpy( dp.hint, "demo_seek <time>  (click or drag the bar)", sizeof( dp.hint ));
+		DP_AddWidget( &r, DPW_SEEK, "demo_seek" );
+	}
+
+	dp.cx += w + 4;
+}
+
+static float con_bgalpha_saved = 0.94f;
+
+/*
+con_clearbg   toggle a fully transparent console background (and its tinted bars)
+*/
+static void Con_ClearBg_f( void )
+{
+	if( con_bgalpha.value > 0.001f )
+	{
+		con_bgalpha_saved = con_bgalpha.value;
+		Cvar_DirectSetValue( &con_bgalpha, 0.0f );
+		Con_Printf( "console background: transparent\n" );
+	}
+	else
+	{
+		Cvar_DirectSetValue( &con_bgalpha, con_bgalpha_saved > 0.05f ? con_bgalpha_saved : 0.94f );
+		Con_Printf( "console background: opaque (%.2f)\n", con_bgalpha.value );
+	}
+}
+
+static void DP_Palette( const char *cvar )
+{
+	static const struct { const char *name, *rgb; } colors[] =
+	{
+		{ "Green", "0 255 0" }, { "Red", "255 0 0" }, { "Blue", "60 120 255" }, { "Yellow", "255 220 0" },
+		{ "Cyan", "0 255 255" }, { "Magenta", "255 0 255" }, { "White", "255 255 255" },
+	};
+
+	for( int i = 0; i < 7; i++ )
+		DP_Button( colors[i].name, va( "demo_set %s \"%s\"", cvar, colors[i].rgb ), CL_DemoCvarIs( cvar, colors[i].rgb ));
+}
+
+static void DP_ValueButton( const char *label, const char *cvar, float value )
+{
+	DP_Button( label, va( "demo_set %s %g", cvar, value ), fabsf( CL_DemoCvarGet( cvar ) - value ) < 0.01f );
+}
+
+static void DP_TabPlayback( const demopanel_state_t *s )
+{
+	static const float speeds[] = { 0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
+
+	DP_Row( "Playback" );
+	DP_Button( s->paused ? "Play" : "Pause", "demo_pause", s->paused );
+	DP_Button( "Step 1", "demo_step 1", false );
+	DP_Button( "Step 5", "demo_step 5", false );
+	DP_Button( "-30s", "demo_skip -30", false );
+	DP_Button( "-10s", "demo_skip -10", false );
+	DP_Button( "+10s", "demo_skip 10", false );
+	DP_Button( "+30s", "demo_skip 30", false );
+
+	DP_Row( "Speed" );
+	for( int i = 0; i < 6; i++ )
+		DP_Button( va( "%gx", speeds[i] ), va( "demo_speed %g", speeds[i] ), fabsf( s->speed - speeds[i] ) < 0.01f );
+
+	DP_Row( "Time" );
+	DP_SeekBar();
+
+	DP_Row( "Loop A-B" );
+	DP_Button( "Set A", "demo_loop a", false );
+	DP_Button( "Set B", "demo_loop b", false );
+	DP_Button( "Loop", "demo_loop", s->loop );
+	if( dp.draw )
+		DP_Text( dp.ox + dp.cx + dp.pad, dp.oy + dp.cy + 4, va( "A %.1f   B %.1f", s->loop_a, s->loop_b ), con.lvlcolor[CON_LVL_INFO], 140 );
+	dp.cx += dp.cw * 22;
+}
+
+static void DP_TabCamera( const demopanel_state_t *s )
+{
+	static const char *const camnames[] = { "POV", "Free", "Tripod", "Third", "Chase" };
+	static const char *const camcmds[] = { "demo_pov", "demo_free", "demo_tripod", "demo_third", "demo_chase" };
+
+	DP_Row( "Camera" );
+	for( int i = 0; i < 5; i++ )
+		DP_Button( camnames[i], camcmds[i], s->mode == i );
+
+	DP_Row( "Target" );
+	DP_Button( "Target <", "demo_target prev", false );
+	DP_Button( "Me", "demo_target me", false );
+	DP_Button( "Target >", "demo_target next", false );
+	if( dp.draw )
+		DP_Text( dp.ox + dp.cx + dp.pad, dp.oy + dp.cy + 4, va( "entity %i", s->target ), con.lvlcolor[CON_LVL_INFO], 140 );
+	dp.cx += dp.cw * 12;
+
+	DP_Row( "Camera set." );
+	DP_Slider( "free speed", "demo_freespeed", 50.0f, 2000.0f, 10.0f );
+	DP_Slider( "fov (0=rec)", "demo_camfov", 0.0f, 150.0f, 1.0f );
+	DP_Slider( "distance", "demo_camdist", 30.0f, 500.0f, 5.0f );
+	DP_Slider( "roll", "demo_camroll", -180.0f, 180.0f, 1.0f );
+
+	DP_Row( "Cam path" );
+	DP_Button( "Add key", "path_add", false );
+	DP_Button( "Remove key", "path_remove", false );
+	DP_Button( "Clear", "path_clear", false );
+	DP_Button( "List", "path_list", false );
+	DP_Button( "Play", "path_play", s->path_play );
+	DP_Button( "Play (seek first)", "path_play seek", false );
+	DP_Button( "Stop", "path_stop", false );
+	DP_Button( "Save", "path_save", false );
+	DP_Button( "Load", "path_load", false );
+	if( dp.draw )
+		DP_Text( dp.ox + dp.cx + dp.pad, dp.oy + dp.cy + 4, va( "%i keys", s->numkeys ), con.lvlcolor[CON_LVL_INFO], 140 );
+	dp.cx += dp.cw * 8;
+
+	DP_Row( "Route" );
+	DP_Button( "Trail", "demo_toggle demo_trail", CL_DemoCvarGet( "demo_trail" ) != 0.0f );
+	DP_Button( "Scan route", "demo_scan", s->scan_busy );
+	DP_Button( "Cancel scan", "demo_scan cancel", false );
+	DP_Button( "Show route", "demo_toggle demo_route", CL_DemoCvarGet( "demo_route" ) != 0.0f );
+	DP_Button( "Show path", "demo_toggle demo_pathshow", CL_DemoCvarGet( "demo_pathshow" ) != 0.0f );
+	if( dp.draw && s->scan_count > 0 )
+		DP_Text( dp.ox + dp.cx + dp.pad, dp.oy + dp.cy + 4, va( "%i route points", s->scan_count ), con.lvlcolor[CON_LVL_INFO], 140 );
+	dp.cx += dp.cw * 18;
+}
+
+static void DP_TabRender( const demopanel_state_t *s )
+{
+	DP_Row( "Entities" );
+	DP_Button( "All", "demo_ents 0", CL_DemoCvarGet( "demo_entmode" ) == 0.0f );
+	DP_Button( "Players", "demo_ents 1", CL_DemoCvarGet( "demo_entmode" ) == 1.0f );
+	DP_Button( "Target only", "demo_ents 2", CL_DemoCvarGet( "demo_entmode" ) == 2.0f );
+	DP_Button( "Radius", "demo_ents 3", CL_DemoCvarGet( "demo_entmode" ) == 3.0f );
+	DP_Button( "Players + radius", "demo_ents 4", CL_DemoCvarGet( "demo_entmode" ) == 4.0f );
+	DP_Button( "None", "demo_ents 5", CL_DemoCvarGet( "demo_entmode" ) == 5.0f );
+	DP_Slider( "radius", "demo_radius", 64.0f, 4096.0f, 32.0f );
+
+	DP_Row( "Map" );
+	DP_Button( "Hide map", "demo_toggle r_demo_noworld", CL_DemoCvarGet( "r_demo_noworld" ) != 0.0f );
+	DP_Button( "Clip map to box", "demo_toggle r_demo_clip", CL_DemoCvarGet( "r_demo_clip" ) != 0.0f );
+	DP_Slider( "box size", "r_demo_clipradius", 64.0f, 4096.0f, 32.0f );
+
+	DP_Row( "Backdrop" );
+	DP_Button( "Black", "demo_set r_demo_bgcolor \"0 0 0\"", CL_DemoCvarIs( "r_demo_bgcolor", "0 0 0" ));
+	DP_Button( "Green", "demo_set r_demo_bgcolor \"0 255 0\"", CL_DemoCvarIs( "r_demo_bgcolor", "0 255 0" ));
+	DP_Button( "Blue", "demo_set r_demo_bgcolor \"0 0 255\"", CL_DemoCvarIs( "r_demo_bgcolor", "0 0 255" ));
+	DP_Button( "White", "demo_set r_demo_bgcolor \"255 255 255\"", CL_DemoCvarIs( "r_demo_bgcolor", "255 255 255" ));
+	DP_Button( "Gray", "demo_set r_demo_bgcolor \"128 128 128\"", CL_DemoCvarIs( "r_demo_bgcolor", "128 128 128" ));
+
+	DP_Row( "Screen" );
+	DP_Button( "Wireframe", "demo_toggle gl_wireframe", CL_DemoCvarGet( "gl_wireframe" ) != 0.0f );
+	DP_Button( "Depth view", "demo_toggle r_demo_depthview", CL_DemoCvarGet( "r_demo_depthview" ) != 0.0f );
+	DP_Slider( "depth range", "r_demo_depthmax", 256.0f, 8192.0f, 64.0f );
+
+	DP_Row( "Grade" );
+	DP_Slider( "brightness", "r_demo_bright", -0.5f, 0.5f, 0.01f );
+	DP_Slider( "contrast", "r_demo_contrast", 0.5f, 2.0f, 0.01f );
+	DP_Slider( "saturation", "r_demo_sat", 0.0f, 2.0f, 0.01f );
+
+	DP_Row( "Filter" );
+	DP_Button( "None", "demo_set r_demo_tint \"255 255 255\"", CL_DemoCvarIs( "r_demo_tint", "255 255 255" ));
+	DP_Button( "Warm", "demo_set r_demo_tint \"255 225 190\"", CL_DemoCvarIs( "r_demo_tint", "255 225 190" ));
+	DP_Button( "Cool", "demo_set r_demo_tint \"190 220 255\"", CL_DemoCvarIs( "r_demo_tint", "190 220 255" ));
+	DP_Button( "Green", "demo_set r_demo_tint \"190 255 200\"", CL_DemoCvarIs( "r_demo_tint", "190 255 200" ));
+	DP_Button( "Red", "demo_set r_demo_tint \"255 170 170\"", CL_DemoCvarIs( "r_demo_tint", "255 170 170" ));
+	DP_Button( "Blue", "demo_set r_demo_tint \"170 190 255\"", CL_DemoCvarIs( "r_demo_tint", "170 190 255" ));
+
+	DP_Row( "Lens" );
+	DP_Slider( "depth of field", "r_demo_dof", 0.0f, 3.0f, 0.05f );
+	DP_Slider( "focus dist", "r_demo_dofdist", 32.0f, 3000.0f, 10.0f );
+	DP_Slider( "focus range", "r_demo_dofrange", 32.0f, 2000.0f, 10.0f );
+	DP_Slider( "motion blur", "r_demo_mblur", 0.0f, 0.95f, 0.01f );
+
+	DP_Row( "Clean feed" );
+	DP_Button( "Hide HUD", "demo_toggle demo_hidehud", CL_DemoCvarGet( "demo_hidehud" ) != 0.0f );
+	DP_Button( "Hide weapon", "demo_toggle demo_hideviewmodel", CL_DemoCvarGet( "demo_hideviewmodel" ) != 0.0f );
+	DP_Button( "All clean", "demo_clean", false );
+	DP_Button( "Clear console bg", "con_clearbg", con_bgalpha.value <= 0.001f );
+	DP_Button( "Info", "demo_info", false );
+	DP_Button( "Reset all effects", "demo_fxreset", false );
+}
+
+static void DP_TabPlayers( const demopanel_state_t *s )
+{
+	DP_Row( "Show" );
+	DP_Button( "All entities", "demo_ents 0", CL_DemoCvarGet( "demo_entmode" ) == 0.0f );
+	DP_Button( "Only players", "demo_ents 1", CL_DemoCvarGet( "demo_entmode" ) == 1.0f );
+	DP_Button( "Only target", "demo_ents 2", CL_DemoCvarGet( "demo_entmode" ) == 2.0f );
+	DP_Button( "Target <", "demo_target prev", false );
+	DP_Button( "Me", "demo_target me", false );
+	DP_Button( "Target >", "demo_target next", false );
+	if( dp.draw )
+		DP_Text( dp.ox + dp.cx + dp.pad, dp.oy + dp.cy + 4, va( "entity %i", s->target ), con.lvlcolor[CON_LVL_INFO], 140 );
+	dp.cx += dp.cw * 12;
+
+	DP_Row( "Look" );
+	DP_ValueButton( "Normal", "r_demo_pmode", 0.0f );
+	DP_ValueButton( "Solid color", "r_demo_pmode", 1.0f );
+	DP_ValueButton( "Shaded color", "r_demo_pmode", 2.0f );
+	DP_ValueButton( "Wireframe", "r_demo_pmode", 3.0f );
+
+	DP_Row( "Skin" );
+	DP_ValueButton( "Original", "r_demo_pmaterial", 0.0f );
+	DP_ValueButton( "White", "r_demo_pmaterial", 1.0f );
+	DP_ValueButton( "Gray", "r_demo_pmaterial", 2.0f );
+	DP_ValueButton( "Black", "r_demo_pmaterial", 3.0f );
+	DP_ValueButton( "Checker", "r_demo_pmaterial", 4.0f );
+
+	DP_Row( "Effects" );
+	DP_Button( "Through walls", "demo_toggle r_demo_pthrough", CL_DemoCvarGet( "r_demo_pthrough" ) != 0.0f );
+	DP_Button( "Outline", "demo_toggle r_demo_poutline", CL_DemoCvarGet( "r_demo_poutline" ) != 0.0f );
+	DP_Slider( "glow", "r_demo_pglow", 0.0f, 255.0f, 5.0f );
+	DP_Slider( "outline width", "r_demo_poutwidth", 1.0f, 8.0f, 0.5f );
+
+	DP_Row( "Color" );
+	DP_Palette( "r_demo_pcolor" );
+	DP_Row( "Behind walls" );
+	DP_Palette( "r_demo_phidden" );
+	DP_Row( "Glow color" );
+	DP_Palette( "r_demo_pglowcolor" );
+	DP_Row( "Outline color" );
+	DP_Palette( "r_demo_poutcolor" );
+
+	DP_Row( "Reset" );
+	DP_Button( "Reset all effects", "demo_fxreset", false );
+}
+
+static void DP_Build( void )
+{
+	static const char *const tabs[] = { "Playback", "Camera", "Render", "Players" };
+	const demopanel_state_t *s = &dp.st;
+
+	DP_Row( "Panel" );
+	for( int i = 0; i < 4; i++ )
+		DP_Button( tabs[i], va( "@tab %i", i ), dp.tab == i );
+
+	switch( dp.tab )
+	{
+	case 1: DP_TabCamera( s ); break;
+	case 2: DP_TabRender( s ); break;
+	case 3: DP_TabPlayers( s ); break;
+	default: DP_TabPlayback( s ); break;
+	}
+}
+
+static void Con_DrawDemoPanel( void )
+{
+	const con_layout_t *L = &con.lay;
+	const demopanel_state_t *s = &dp.st;
+	int width, height, a;
+	rgba_t c;
+
+	dp.visible = false;
+
+	if( !Con_NewStyle( ) || !con.curFont || cls.key_dest != key_console || !CL_DemoPanelState( &dp.st ))
+	{
+		dp.count = 0;
+		dp.drag = -1;
+		return;
+	}
+
+	// the mouse button was released: finish a seek or a slider drag
+	if( dp.drag >= 0 && !Key_IsDown( K_MOUSE1 ))
+	{
+		if( dp.drag < dp.count && dp.w[dp.drag].type == DPW_SEEK )
+			Cbuf_AddText( va( "demo_seek %.2f\n", dp.seekfrac * s->length ));
+
+		dp.drag = -1;
+	}
+
+	dp.visible = true;
+	dp.ch = con.curFont->charHeight;
+	dp.pad = con.curFont->charWidths[' '];
+	dp.cw = Q_max( con.curFont->charWidths['O'] - 1, 1 );
+	dp.rowh = dp.ch + 8;
+	dp.labw = dp.cw * 12;
+	width = L->panel.right - L->panel.left;
+
+	// pass 1: measure
+	dp.draw = false;
+	dp.started = false;
+	dp.ox = dp.oy = 0;
+	dp.left = dp.pad;
+	dp.right = width - dp.pad;
+	dp.cx = dp.left;
+	dp.cy = dp.rowh + 4;
+	DP_Build();
+	height = dp.cy + dp.rowh + 4 + dp.rowh;	// last row + hint line
+
+	Con_SetRect( &dp.box, L->panel.left, L->panel.bottom + 4, L->panel.right, 0 );
+	if( dp.box.top + height > refState.height - 2 )
+		dp.box.top = Q_max( refState.height - 2 - height, 0 );
+	dp.box.bottom = dp.box.top + height;
+
+	// window
+	a = bound( 0, (int)( con_bgalpha.value * 255.0f ), 255 );
+	Con_Fill( dp.box.left, dp.box.top, width, height, con.bgcolor, a );
+	Con_ShiftColor( c, con.bgcolor, 16 );
+	Con_Fill( dp.box.left, dp.box.top, width, dp.rowh, c, a ? Q_min( 255, a + 24 ) : 0 );
+	Con_Fill( dp.box.left, dp.box.top + dp.rowh - 1, width, 1, con.accent, 220 );
+	Con_Fill( dp.box.left, dp.box.top, width, 1, con.accent, 110 );
+	Con_Fill( dp.box.left, dp.box.bottom - 1, width, 1, con.accent, 110 );
+	Con_Fill( dp.box.left, dp.box.top, 1, height, con.accent, 110 );
+	Con_Fill( dp.box.right - 1, dp.box.top, 1, height, con.accent, 110 );
+
+	DP_Text( dp.box.left + dp.pad * 2, dp.box.top + 4, "Demo tools", con.accent, 255 );
+	{
+		const char *status = va( "%.1f / %.1f s   %s   x%g%s", s->time, s->length, s->paused ? "PAUSED" : "playing",
+			s->speed, s->seeking ? "   seeking..." : "" );
+
+		DP_Text( dp.box.right - DP_TextWidth( status ) - dp.pad * 2, dp.box.top + 4, status, con.lvlcolor[CON_LVL_INFO], 200 );
+	}
+
+	// pass 2: draw and collect the clickable rects
+	dp.draw = true;
+	dp.started = false;
+	dp.count = 0;
+	dp.hint[0] = '\0';
+	dp.ox = dp.box.left;
+	dp.oy = dp.box.top;
+	dp.cx = dp.left;
+	dp.cy = dp.rowh + 4;
+	DP_Build();
+
+	// hint line
+	{
+		rgba_t dim = { 150, 156, 168, 255 };
+		int y = dp.box.bottom - dp.rowh;
+
+		Con_Fill( dp.box.left + 1, y - 1, width - 2, 1, con.accent, 60 );
+
+		if( dp.hint[0] )
+			DP_Text( dp.box.left + dp.pad * 2, y + 4, va( "> %s", dp.hint ), con.lvlcolor[CON_LVL_CMD], 255 );
+		else DP_Text( dp.box.left + dp.pad * 2, y + 4, "Buttons run console commands, the result is printed in the console above", dim, 200 );
+	}
+
+	ref.dllFuncs.Color4ub( 255, 255, 255, 255 );
+}
+
+static void Con_DemoPanelDrag( int x, int y )
+{
+	dpwidget_t *w;
+	float frac, v;
+
+	if( !dp.visible || dp.drag < 0 || dp.drag >= dp.count )
+		return;
+
+	if( !Key_IsDown( K_MOUSE1 ))
+		return; // released, finished in the draw function
+
+	w = &dp.w[dp.drag];
+	frac = bound( 0.0f, (float)( x - w->r.left ) / (float)Q_max( w->r.right - w->r.left, 1 ), 1.0f );
+
+	if( w->type == DPW_SEEK )
+	{
+		dp.seekfrac = frac;
+	}
+	else if( w->type == DPW_SLIDER )
+	{
+		v = w->min + frac * ( w->max - w->min );
+
+		if( w->step > 0.0f )
+			v = floorf( v / w->step + 0.5f ) * w->step;
+
+		CL_DemoCvarSet( w->cmd, v );
+	}
+}
+
+static qboolean Con_DemoPanelClick( int x, int y )
+{
+	if( !dp.visible || !Con_PointIn( &dp.box, x, y ))
+		return false;
+
+	con.filter_focus = false;
+
+	for( int i = 0; i < dp.count; i++ )
+	{
+		dpwidget_t *w = &dp.w[i];
+
+		if( !Con_PointIn( &w->r, x, y ))
+			continue;
+
+		if( w->type == DPW_BUTTON )
+		{
+			if( w->cmd[0] == '@' ) dp.tab = bound( 0, Q_atoi( w->cmd + 5 ), 3 );
+			else Cbuf_AddText( va( "%s\n", w->cmd ));
+		}
+		else
+		{
+			dp.drag = i;
+			dp.seekfrac = bound( 0.0f, (float)( x - w->r.left ) / (float)Q_max( w->r.right - w->r.left, 1 ), 1.0f );
+			Con_DemoPanelDrag( x, y );
+		}
+
+		return true;
+	}
+
+	return true; // empty space in the panel: swallow the click
+}
+
+static void Con_DrawPanel( int lines )
+{
+	const int W = refState.width, H = refState.height;
+	static const rgba_t black = { 0, 0, 0, 255 };
+	rgba_t c, dim;
+	wrect_t pr;
+	int a, yoff, ch, pad, ty, drawn = 0;
+	string curbuild;
+
+	if( lines <= 0 )
+		return;
+
+	// menu / loading: draw the console background full screen and darken it
+	if( lines >= H )
+	{
+		ref.dllFuncs.GL_SetRenderMode( kRenderNormal );
+		ref.dllFuncs.Color4ub( 255, 255, 255, 255 );
+		if( W * 3 / 4 < H )
+			ref.dllFuncs.R_DrawStretchPic( 0, lines - H, W, H - W * 3 / 4, 0, 0, 1, 1, R_GetBuiltinTexture( REF_BLACK_TEXTURE ));
+		ref.dllFuncs.R_DrawStretchPic( 0, lines - W * 3 / 4, W, W * 3 / 4, 0, 0, 1, 1, con.background );
+		Con_Fill( 0, 0, W, H, black, 150 );
+	}
+
+	if( !con.curFont || !host.allow_console )
+		return;
+
+	ch = con.curFont->charHeight;
+	pad = con.curFont->charWidths[' '];
+
+	// slide in from the top
+	Con_PanelRect( &pr );
+	yoff = lines < pr.bottom ? lines - pr.bottom : 0;
+	Con_ComputeLayout( yoff );
+
+	const con_layout_t *L = &con.lay;
+	const int pw = L->panel.right - L->panel.left;
+	const int ph = L->panel.bottom - L->panel.top;
+
+	a = bound( 0, (int)( con_bgalpha.value * 255.0f ), 255 );
+
+	// window body
+	Con_Fill( L->panel.left, L->panel.top, pw, ph, con.bgcolor, a );
+
+	Con_ShiftColor( c, con.bgcolor, 16 );
+	Con_Fill( L->title.left, L->title.top, pw, L->title.bottom - L->title.top, c, a ? Q_min( 255, a + 24 ) : 0 );
+	Con_ShiftColor( c, con.bgcolor, 6 );
+	Con_Fill( L->toolbar.left, L->toolbar.top, pw, L->toolbar.bottom - L->toolbar.top, c, a ? Q_min( 255, a + 8 ) : 0 );
+	Con_ShiftColor( c, con.bgcolor, -8 );
+	Con_Fill( L->input.left, L->input.top, L->input.right - L->input.left, L->input.bottom - L->input.top, c, a ? Q_min( 255, a + 16 ) : 0 );
+
+	// optional background image behind the log
+	if( con.bgimage )
+	{
+		ref.dllFuncs.GL_SetRenderMode( kRenderTransTexture );
+		ref.dllFuncs.Color4ub( 255, 255, 255, bound( 0, (int)( con_bgimagealpha.value * 255.0f ), 255 ));
+		ref.dllFuncs.R_DrawStretchPic( L->log.left, L->log.top, L->log.right - L->log.left, L->log.bottom - L->log.top, 0, 0, 1, 1, con.bgimage );
+		ref.dllFuncs.Color4ub( 255, 255, 255, 255 );
+	}
+
+	// accent line under the title and a thin border
+	Con_Fill( L->title.left, L->title.bottom - 1, pw, 1, con.accent, 220 );
+	Con_Fill( L->panel.left, L->panel.top, pw, 1, con.accent, 110 );
+	Con_Fill( L->panel.left, L->panel.bottom - 1, pw, 1, con.accent, 110 );
+	Con_Fill( L->panel.left, L->panel.top, 1, ph, con.accent, 110 );
+	Con_Fill( L->panel.right - 1, L->panel.top, 1, ph, con.accent, 110 );
+
+	// title
+	ty = L->title.top + 4;
+	CL_DrawString( L->title.left + pad * 2, ty, "Console", con.accent, con.curFont, 0 );
+
+	Q_snprintf( curbuild, sizeof( curbuild ), XASH_ENGINE_NAME " %i/" XASH_VERSION " (%s-%s build %i)", PROTOCOL_VERSION, Q_buildos(), Q_buildarch(), Q_buildnum( ));
+	{
+		int len;
+
+		CL_DrawStringLen( con.curFont, curbuild, &len, NULL, 0 );
+		memcpy( dim, con.lvlcolor[CON_LVL_INFO], sizeof( dim ));
+		dim[3] = 110;
+		CL_DrawString( L->title.right - len - pad * 2, ty, curbuild, dim, con.curFont, 0 );
+	}
+
+	// toolbar buttons
+	for( int i = 0; i < CON_BUTTON_COUNT; i++ )
+	{
+		const wrect_t *rc = &con.buttons[i];
+		qboolean hot = Con_PointIn( rc, con.mouse_x, con.mouse_y );
+		rgba_t color = { 150, 156, 168, 255 };
+		int bgalpha = hot ? 46 : 18;
+		const byte *bg = color;
+
+		if( i >= CON_BUTTON_LVL_INFO )
+		{
+			int lvl = i - CON_BUTTON_LVL_INFO;
+
+			if( FBitSet( con.levelmask, 1 << lvl ))
+			{
+				memcpy( color, con.lvlcolor[lvl], sizeof( color ));
+				bg = con.lvlcolor[lvl];
+				bgalpha = hot ? 90 : 56;
+			}
+		}
+		else
+		{
+			memcpy( color, con.lvlcolor[CON_LVL_INFO], sizeof( color ));
+			bg = con.lvlcolor[CON_LVL_INFO];
+
+			if( i == CON_BUTTON_COPY && !Con_HasSelection( ))
+				color[3] = 90; // nothing to copy
+		}
+
+		Con_Fill( rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, bg, bgalpha );
+		CL_DrawString( rc->left + pad, rc->top + ( rc->bottom - rc->top - ch ) / 2, con_buttons[i], color, con.curFont, 0 );
+	}
+
+	// filter box
+	Con_Fill( L->filter.left, L->filter.top, L->filter.right - L->filter.left, L->filter.bottom - L->filter.top, black, 90 );
+	if( con.filter_focus )
+	{
+		Con_Fill( L->filter.left, L->filter.bottom - 1, L->filter.right - L->filter.left, 1, con.accent, 255 );
+	}
+	ty = L->filter.top + ( L->filter.bottom - L->filter.top - ch ) / 2;
+	if( !con.filter.buffer[0] && !con.filter_focus )
+	{
+		memcpy( dim, con.lvlcolor[CON_LVL_INFO], sizeof( dim ));
+		dim[3] = 80;
+		CL_DrawString( L->filter.left + pad, ty, "Filter (Ctrl+F)", dim, con.curFont, 0 );
+	}
+	else Field_DrawInputLine( L->filter.left + pad, ty, &con.filter, 255, con.filter_focus );
+
+	// log
+	con.draw_lastline = -1;
+
+	if( CON_LINES_COUNT > 0 )
+	{
+		int lastline, x, y = L->log.bottom - ch - 2;
+		int maxw = ( L->log.right - L->log.left ) - pad * 2;
+
+		Con_LastVisibleLine( &lastline );
+
+		if( con.backscroll )
+		{
+			Con_Fill( L->log.left, y, L->log.right - L->log.left, ch, con.accent, 40 );
+			CL_DrawString( L->log.left + pad, y, "scrolled up - Ctrl+End to jump to the latest line", con.accent, con.curFont, 0 );
+			y -= ch;
+		}
+
+		con.draw_lastline = lastline;
+		con.draw_x = L->log.left + pad;
+		con.draw_y = y;
+		x = lastline;
+
+		while( 1 )
+		{
+			int h = Con_DrawConsoleLine( &L->log, y, x, L->log.top, maxw );
+
+			if( h > 0 )
+				drawn++;
+
+			y -= h;
+
+			if( x == 0 || y < L->log.top )
+				break;
+			x--;
+		}
+
+		con.draw_firstline = x;
+	}
+
+	if( !drawn && ( con.filter.buffer[0] || con.levelmask != CON_LVLMASK_ALL ))
+	{
+		memcpy( dim, con.lvlcolor[CON_LVL_INFO], sizeof( dim ));
+		dim[3] = 110;
+		CL_DrawString( L->log.left + pad, L->log.top + ch / 2, "No lines match the current filter", dim, con.curFont, 0 );
+	}
+
+	// input row
+	ty = L->input.top + ( L->input.bottom - L->input.top - ch ) / 2;
+	CL_DrawString( L->input.left + pad, ty, ">", con.accent, con.curFont, 0 );
+
+	if( !con.input.buffer[0] && !con.filter_focus )
+	{
+		memcpy( dim, con.lvlcolor[CON_LVL_INFO], sizeof( dim ));
+		dim[3] = 70;
+		CL_DrawString( L->input_x, ty, "Type a command or cvar...", dim, con.curFont, 0 );
+	}
+	Field_DrawInputLine( L->input_x, ty, &con.input, 255, !con.filter_focus );
+
+	// suggestion list, above the input row
+	con.sugg_rows = 0;
+	memset( &con.sugg_box, 0, sizeof( con.sugg_box ));
+
+	if( con_sugg_count > 0 && !con.filter_focus )
+	{
+		int rows = Q_min( con_sugg_count, CON_SUGGROWS );
+		int rowh = ch + 2;
+		int first = 0, namew = 0, boxw, boxh, more = con_sugg_count > rows;
+		wrect_t box;
+
+		if( con_sugg_sel >= 0 )
+			first = bound( 0, con_sugg_sel - rows / 2, con_sugg_count - rows );
+
+		for( int i = 0; i < rows; i++ )
+		{
+			int w;
+
+			CL_DrawStringLen( con.curFont, con_sugg[first + i].name, &w, NULL, 0 );
+			namew = Q_max( namew, w );
+		}
+
+		boxw = bound( namew + pad * 6, ( L->input.right - L->input_x ) - pad * 2, Q_max( con.curFont->charWidths['O'] * 88, namew + pad * 6 ));
+		boxw = Q_min( boxw, pw - pad * 2 );
+		boxh = rows * rowh + 4 + ( more ? ch : 0 );
+
+		Con_SetRect( &box, L->input_x - pad, L->input.top - boxh - 1, L->input_x - pad + boxw, L->input.top - 1 );
+		con.sugg_box = box;
+		con.sugg_first = first;
+		con.sugg_rows = rows;
+		con.sugg_rowh = rowh;
+
+		Con_ShiftColor( c, con.bgcolor, 22 );
+		Con_Fill( box.left, box.top, boxw, boxh, c, 250 );
+		Con_Fill( box.left, box.top, boxw, 1, con.accent, 160 );
+		Con_Fill( box.left, box.bottom - 1, boxw, 1, con.accent, 160 );
+		Con_Fill( box.left, box.top, 1, boxh, con.accent, 160 );
+		Con_Fill( box.right - 1, box.top, 1, boxh, con.accent, 160 );
+
+		for( int i = 0; i < rows; i++ )
+		{
+			const con_sugg_t *s = &con_sugg[first + i];
+			int y = box.top + 2 + i * rowh;
+			int x = box.left + pad * 2 + namew + pad * 2;
+			int avail = box.right - pad - x;
+			char info[sizeof( s->info )];
+			rgba_t namecolor, infocolor;
+
+			if( first + i == con_sugg_sel )
+				Con_Fill( box.left + 1, y, boxw - 2, rowh, con.accent, 90 );
+
+			memcpy( namecolor, con.lvlcolor[CON_LVL_INFO], sizeof( namecolor ));
+			CL_DrawString( box.left + pad, y + 1, s->name, namecolor, con.curFont, 0 );
+
+			memcpy( infocolor, s->cvar ? con.lvlcolor[CON_LVL_CMD] : con.lvlcolor[CON_LVL_INFO], sizeof( infocolor ));
+			infocolor[3] = s->cvar ? 220 : 110;
+
+			if( avail > pad * 4 )
+			{
+				Q_strncpy( info, s->info, sizeof( info ));
+				if( Con_LineWidth( info, Q_strlen( info )) > avail )
+					info[Con_LineOffsetAt( info, avail )] = '\0';
+				CL_DrawString( x, y + 1, info, infocolor, con.curFont, 0 );
+			}
+		}
+
+		if( more )
+		{
+			memcpy( dim, con.lvlcolor[CON_LVL_INFO], sizeof( dim ));
+			dim[3] = 110;
+			CL_DrawString( box.left + pad, box.top + 2 + rows * rowh, va( "%i matches - Tab / arrows to browse", con_sugg_count ), dim, con.curFont, 0 );
+		}
+	}
+
+	Con_DrawDemoPanel();
+
+	SCR_DrawFPS( 4 );
+	ref.dllFuncs.Color4ub( 255, 255, 255, 255 );
+}
+
+/*
+================
+Con_DrawSolidConsole
+
+Picks the console style
+================
+*/
+static void Con_DrawSolidConsole( int lines )
+{
+	if( Con_NewStyle( ))
+		Con_DrawPanel( lines );
+	else Con_DrawClassicConsole( lines );
 }
 
 /*
@@ -2545,6 +4239,13 @@ static int Con_DestHeight( void )
 	if( cls.state < ca_active || cl.first_frame )
 		return refState.height;	// full screen
 
+	if( Con_NewStyle( ))
+	{
+		wrect_t pr;
+		Con_PanelRect( &pr );
+		return pr.bottom;
+	}
+
 	return refState.height >> 1;	// half screen
 }
 
@@ -2566,6 +4267,15 @@ qboolean Con_GetInputRect( int *x, int *y, int *w, int *h )
 
 		if( lines <= 0 )
 			return false;
+
+		if( Con_NewStyle( ))
+		{
+			*x = con.lay.input_x;
+			*y = con.lay.input.top + 4;
+			*w = con.lay.input.right - *x;
+			*h = con.curFont->charHeight;
+			return true;
+		}
 
 		wrect_t safe;
 		Con_GetSafeArea( lines, &safe );
@@ -2610,10 +4320,14 @@ Scroll it up or down
 void Con_RunConsole( void )
 {
 	Con_SetColor( );
+	Con_UpdateStyleCvars( false );
 
 	con.showlines = Con_DestHeight();
 
 	float lines_per_frame = fabs( scr_conspeed.value ) * host.realframetime;
+
+	if( Con_NewStyle( ))
+		lines_per_frame *= 3.0f; // panel slides faster than the classic console
 
 	if( con.showlines < con.vislines )
 	{
@@ -2691,6 +4405,13 @@ void Con_CharEvent( int key )
 			return;
 		}
 
+		if( Con_NewStyle( ) && con.filter_focus )
+		{
+			Field_CharEvent( &con.filter, key );
+			con.backscroll = 0;
+			return;
+		}
+
 		Field_CharEvent( &con.input, key );
 		Con_InputCompletion();
 	}
@@ -2756,6 +4477,8 @@ void Con_VidInit( void )
 
 	if( Sys_CheckParm( "-oldfont" ))
 		Cvar_DirectSet( &con_oldfont, "1" );
+
+	con.bgimage_dirty = true; // renderer was restarted, textures are gone
 
 	Con_LoadConchars();
 	Con_CheckResize();

@@ -977,6 +977,7 @@ void R_RenderScene( void )
 	R_SetupFrame();
 	R_SetupGL( true );
 	R_Clear( ~0 );
+	R_DemoFxClearBackground();
 
 	R_MarkLeaves();
 	R_DrawFog ();
@@ -984,14 +985,24 @@ void R_RenderScene( void )
 		R_AnimateRipples();
 
 	R_CheckGLFog();
-	R_DrawWorld();
+	if( !r_demo_noworld.value )
+	{
+		R_DemoFxWorldClip( true );
+		R_DrawWorld();
+		R_DemoFxWorldClip( false );
+	}
 	R_CheckFog();
 
 	gEngfuncs.CL_ExtraUpdate ();	// don't let sound get messed up if going slow
 
 	R_DrawEntitiesOnList();
 
-	R_DrawWaterSurfaces();
+	if( !r_demo_noworld.value )
+	{
+		R_DemoFxWorldClip( true );
+		R_DrawWaterSurfaces();
+		R_DemoFxWorldClip( false );
+	}
 }
 
 void R_GammaChanged( qboolean do_reset_gamma )
@@ -1124,6 +1135,9 @@ void R_RenderFrame( const ref_viewpass_t *rvp )
 
 	tr.realframecount++; // right called after viewmodel events
 	R_RenderScene();
+
+	// demo tools: color grading, depth of field, motion blur (3D scene only, the HUD comes later)
+	R_DemoFxPostScene();
 
 	return;
 }

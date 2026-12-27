@@ -827,6 +827,37 @@ void CL_Record_f( void );
 void CL_Stop_f( void );
 void CL_ListDemo_f( void );
 int CL_GetDemoComment( const char *demoname, char *comment );
+void CL_DemoInit( void );
+void CL_DemoFrame( void );
+qboolean CL_DemoCameraOverride( vec3_t org, vec3_t ang, float *fov );
+qboolean CL_DemoHideHUD( void );
+qboolean CL_DemoHideViewModel( void );
+void CL_DemoDraw3D( void );
+
+// demo panel (console.c) <-> demo tools (cl_demo.c)
+typedef struct
+{
+	int		mode;		// 0 pov, 1 free, 2 tripod, 3 third, 4 chase
+	int		target;
+	int		numkeys;
+	int		scan_count;
+	qboolean	paused;
+	qboolean	loop;
+	qboolean	path_play;
+	qboolean	scan_busy;
+	qboolean	seeking;
+	float		time;
+	float		length;
+	float		loop_a, loop_b;
+	float		speed;
+} demopanel_state_t;
+
+qboolean CL_DemoPanelState( demopanel_state_t *st );	// false when no demo is playing
+float CL_DemoCvarGet( const char *name );
+qboolean CL_DemoCvarIs( const char *name, const char *value );
+qboolean CL_DemoEntityAllowed( cl_entity_t *ent );
+qboolean CL_DemoRefreshEntities( void );
+void CL_DemoCvarSet( const char *name, float value );
 
 //
 // cl_events.c
@@ -919,9 +950,11 @@ static inline model_t *CL_ModelHandle( int modelindex )
 	return likely( modelindex >= 0 && modelindex < MAX_MODELS ) ? cl.models[modelindex] : NULL;
 }
 
+qboolean CL_DemoForceThirdPerson( void );
+
 static inline qboolean CL_IsThirdPerson( void )
 {
-	return clgame.dllFuncs.CL_IsThirdPerson();
+	return clgame.dllFuncs.CL_IsThirdPerson() || CL_DemoForceThirdPerson();
 }
 
 static inline cl_entity_t *CL_GetLocalPlayer( void )

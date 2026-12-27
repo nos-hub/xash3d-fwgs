@@ -1258,6 +1258,7 @@ static void GL_InitCommands( void )
 	gEngfuncs.Cvar_RegisterVariable( &gl_nosort );
 	gEngfuncs.Cvar_RegisterVariable( &gl_test );
 	gEngfuncs.Cvar_RegisterVariable( &gl_wireframe );
+	R_DemoFxInit();
 	gEngfuncs.Cvar_RegisterVariable( &gl_msaa );
 	gEngfuncs.Cvar_RegisterVariable( &gl_stencilbits );
 	gEngfuncs.Cvar_RegisterVariable( &gl_round_down );
@@ -1383,6 +1384,7 @@ void R_Shutdown( void )
 		return;
 
 	GL_RemoveCommands();
+	R_DemoFxShutdown();
 	GL_FreeRenderTargets();
 	R_ShutdownImages();
 #if !XASH_GLES && !XASH_GL_STATIC

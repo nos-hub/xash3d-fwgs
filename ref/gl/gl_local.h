@@ -813,6 +813,17 @@ extern convar_t r_ripple_spawntime;
 extern convar_t r_large_lightmaps;
 extern convar_t r_scene_scale;
 
+// demo tools fx (gl_demofx.c)
+extern convar_t r_demo_pmode, r_demo_pmaterial, r_demo_pthrough, r_demo_pcolor, r_demo_phidden;
+extern convar_t r_demo_pglow, r_demo_pglowcolor, r_demo_poutline, r_demo_poutwidth, r_demo_poutcolor;
+void R_DemoParseColor( const convar_t *cv, float *rgb );
+void R_DemoFxInit( void );
+void R_DemoFxShutdown( void );
+void R_DemoFxWorldClip( qboolean enable );
+void R_DemoFxClearBackground( void );
+extern convar_t r_demo_noworld;
+void R_DemoFxPostScene( void );
+
 //
 // engine shared convars
 //

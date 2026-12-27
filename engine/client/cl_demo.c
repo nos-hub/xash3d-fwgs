@@ -16,6 +16,7 @@ GNU General Public License for more details.
 #include "common.h"
 #include "client.h"
 #include "net_encode.h"
+#include "platform/platform.h"
 
 #define dem_unknown		0	// unknown command
 #define dem_norewind	1	// startup message
@@ -110,6 +111,8 @@ struct
 } demo;
 
 static qboolean CL_NextDemo( void );
+static qboolean CL_DemoIsHeld( void );
+static qboolean dt_keepconsole;	// a seek restart is in flight: keep the console open
 
 static int CL_GetDemoNetProtocol( connprotocol_t proto )
 {
@@ -711,8 +714,13 @@ static void CL_DemoStartPlayback( int mode )
 		CL_Disconnect();
 		SV_Shutdown( "Server was killed due to demo playback start\n" );
 
-		Con_FastClose();
+		if( !dt_keepconsole )
+			Con_FastClose();
+
 		UI_SetActiveMenu( false );
+
+		if( dt_keepconsole )
+			Key_SetKeyDest( key_console );
 	}
 
 	cls.demoplayback = mode;
@@ -940,7 +948,7 @@ qboolean CL_DemoReadMessage( byte *buffer, size_t *length )
 		return false;
 	}
 
-	if(( !cl.background && ( cl.paused || cls.key_dest != key_game )) || cls.key_dest == key_console )
+	if( CL_DemoIsHeld( ))
 	{
 		demo.starttime += host.frametime;
 		return false; // paused
@@ -1765,4 +1773,1875 @@ void CL_ListDemo_f( void )
 	}
 
 	FS_Close( f );
+}
+
+/*
+=======================================================================
+
+DEMO TOOLS
+
+transport (pause / step / skip / seek / loop / speed)
+cameras   (free / tripod / third person / chase / camera path)
+visuals   (path + trail drawing, hide HUD, hide viewmodel)
+
+Everything is a console command, so a menu is just buttons that run them.
+One clock (CL_DemoGetTime) drives everything.
+One camera hook (CL_DemoCameraOverride) is called from cl_view.c.
+
+=======================================================================
+*/
+extern convar_t sys_timescale;	// host.c
+extern convar_t m_pitch;		// input.c
+extern convar_t m_yaw;		// input.c
+
+#define DT_MAXKEYS	256
+#define DT_MAXTRAIL	4096
+#define DT_MAXSCAN	8192
+
+typedef enum
+{
+	DTCAM_POV = 0,	// normal recorded view
+	DTCAM_FREE,	// fly around
+	DTCAM_TRIPOD,	// fixed position, looks at the target
+	DTCAM_THIRD,	// behind the target, follows the recorded view angles
+	DTCAM_CHASE,	// behind the target, follows its movement direction
+} dtcam_t;
+
+typedef struct
+{
+	float	time;		// demo time in seconds
+	vec3_t	org;
+	vec3_t	ang;
+	float	fov;
+} dtkey_t;
+
+typedef struct
+{
+	float	time;
+	vec3_t	org;
+} dttrail_t;
+
+static struct
+{
+	// transport
+	int		stepframes;	// frames left before pausing again
+	qboolean	seek_active;
+	qboolean	seek_restarting;	// waiting for the restarted demo to be running
+	qboolean	seek_sawload;	// restart: we saw the demo reloading
+	qboolean	seek_applied;	// the fast-forward shift was applied, waiting for parse
+	qboolean	seek_repause;
+	float		seek_target;
+	int		seek_tries;
+	int		seek_wait;
+	double		seek_expire;
+	string		seek_name;
+
+	// A-B loop
+	qboolean	loop;
+	float		loop_a, loop_b;
+
+	// camera
+	dtcam_t		mode;
+	vec3_t		org, ang, vel;	// virtual camera
+	float		fov;
+	vec3_t		out_org, out_ang;	// what was rendered last (any mode)
+	float		out_fov;
+	qboolean	have_out;
+	qboolean	mouse_primed;	// cursor was centered, deltas are valid
+	int		target;		// entity index to follow, 0 = recorded player
+	double		lasttime;
+	int		lastframe;
+	float		chase_yaw;
+	vec3_t		chase_last;
+	qboolean	chase_valid;
+
+	// path
+	dtkey_t		keys[DT_MAXKEYS];
+	int		numkeys;
+	qboolean	path_play;
+
+	// trail
+	dttrail_t	trail[DT_MAXTRAIL];
+	int		trail_head;
+	int		trail_count;
+	int		trail_target;
+
+	// route pre-scan (whole route of the target, read ahead by fast-forwarding the demo)
+	dttrail_t	scan[DT_MAXSCAN];
+	int		scan_count;
+	qboolean	scan_pending;	// waiting for the rewind to the start
+	qboolean	scan_active;
+	qboolean	scan_sampled;	// sample taken this step, clock may advance
+	int		scan_target;
+	float		scan_step;
+	float		scan_return;	// where to go back to afterwards
+	qboolean	scan_repause;
+	float		scan_lasttime;
+	int		scan_stuck;
+} tools;
+
+// readouts (the engine writes them, a menu reads them)
+static CVAR_DEFINE_AUTO( demo_time, "0", 0, "current demo position in seconds (read only)" );
+static CVAR_DEFINE_AUTO( demo_length, "0", 0, "total demo length in seconds (read only)" );
+static CVAR_DEFINE_AUTO( demo_paused, "0", 0, "1 while the demo is paused (read only)" );
+
+// settings
+static CVAR_DEFINE_AUTO( demo_ui_nopause, "1", FCVAR_ARCHIVE, "1 = opening the console or a menu does not pause the demo" );
+static CVAR_DEFINE_AUTO( demo_freespeed, "400", FCVAR_ARCHIVE, "free camera speed in units per second" );
+static CVAR_DEFINE_AUTO( demo_freeaccel, "10", FCVAR_ARCHIVE, "free camera smoothing, 0 = instant" );
+static CVAR_DEFINE_AUTO( demo_freesens, "1", FCVAR_ARCHIVE, "free camera mouse sensitivity multiplier" );
+static CVAR_DEFINE_AUTO( demo_camfov, "0", 0, "camera fov, 0 = use the recorded fov" );
+static CVAR_DEFINE_AUTO( demo_camroll, "0", 0, "camera roll in degrees" );
+static CVAR_DEFINE_AUTO( demo_camdist, "120", FCVAR_ARCHIVE, "distance behind the target for third and chase cameras" );
+static CVAR_DEFINE_AUTO( demo_camheight, "17", FCVAR_ARCHIVE, "height above the target origin that the cameras aim at" );
+static CVAR_DEFINE_AUTO( demo_camsmooth, "6", FCVAR_ARCHIVE, "tripod and chase smoothing, 0 = instant" );
+static CVAR_DEFINE_AUTO( demo_entmode, "0", 0, "entity filter: 0 all, 1 players only, 2 selected player only, 3 radius around target, 4 players + radius, 5 none" );
+static CVAR_DEFINE_AUTO( demo_radius, "512", 0, "radius for the entity filter modes 3 and 4" );
+static CVAR_DEFINE_AUTO( demo_hidehud, "0", 0, "hide the whole HUD during demo playback" );
+static CVAR_DEFINE_AUTO( demo_hideviewmodel, "0", 0, "hide the weapon model during demo playback" );
+static CVAR_DEFINE_AUTO( demo_pathshow, "1", 0, "draw the camera path (hidden with demo_hidehud)" );
+static CVAR_DEFINE_AUTO( demo_trail, "0", 0, "draw the trail of the target (hidden with demo_hidehud)" );
+static CVAR_DEFINE_AUTO( demo_route, "1", 0, "draw the scanned route of the target (see demo_scan)" );
+static CVAR_DEFINE_AUTO( demo_traillen, "10", 0, "trail length in seconds, 0 = everything recorded" );
+
+/*
+=================
+small math helpers
+=================
+*/
+static float DT_AngleDiff( float a, float b )
+{
+	float d = fmodf( a - b, 360.0f );
+
+	if( d > 180.0f ) d -= 360.0f;
+	if( d < -180.0f ) d += 360.0f;
+
+	return d;
+}
+
+static float DT_DistSq( const vec3_t a, const vec3_t b )
+{
+	return ( a[0] - b[0] ) * ( a[0] - b[0] ) + ( a[1] - b[1] ) * ( a[1] - b[1] ) + ( a[2] - b[2] ) * ( a[2] - b[2] );
+}
+
+static float DT_Blend( float rate, float frametime )
+{
+	// frame rate independent exponential smoothing, rate <= 0 means no smoothing
+	if( rate <= 0.0f ) return 1.0f;
+	return 1.0f - expf( -rate * frametime );
+}
+
+static void DT_AimAngles( const vec3_t from, const vec3_t to, vec3_t ang )
+{
+	vec3_t	d;
+	float	flat;
+
+	VectorSubtract( to, from, d );
+	flat = sqrtf( d[0] * d[0] + d[1] * d[1] );
+
+	ang[YAW] = RAD2DEG( atan2f( d[1], d[0] ));
+	ang[PITCH] = -RAD2DEG( atan2f( d[2], flat )); // positive pitch looks down
+	ang[ROLL] = 0.0f;
+}
+
+static void DT_SlerpAngles( const vec3_t from, const vec3_t to, float frac, vec3_t out )
+{
+	vec4_t	q1, q2, q;
+
+	AngleQuaternion( from, q1, false );
+	AngleQuaternion( to, q2, false );
+	QuaternionSlerp( q1, q2, frac, q );
+	QuaternionAngle( q, out );
+}
+
+/*
+=================
+CL_DemoGetLength
+
+total length in seconds
+=================
+*/
+static float CL_DemoGetLength( void )
+{
+	float	len = 0.0f;
+
+	if( cls.demoplayback != DEMO_XASH3D || !demo.directory.entries )
+		return 0.0f;
+
+	for( int i = 0; i < demo.directory.numentries; i++ )
+	{
+		if( demo.directory.entries[i].entrytype == DEMO_NORMAL )
+			len += demo.directory.entries[i].playback_time;
+	}
+
+	return len;
+}
+
+/*
+=================
+CL_DemoGetTime
+
+THE demo clock: seconds from the start of the demo.
+smooth every frame, frozen while paused, follows skips
+=================
+*/
+static float CL_DemoGetTime( void )
+{
+	float	t = 0.0f, elapsed;
+	float	len = CL_DemoGetLength();
+
+	if( cls.demoplayback != DEMO_XASH3D || !demo.directory.entries || demo.entryIndex < 1 )
+		return 0.0f;
+
+	for( int i = 0; i < demo.entryIndex && i < demo.directory.numentries; i++ )
+		t += demo.directory.entries[i].playback_time;
+
+	elapsed = CL_GetDemoPlaybackClock() - demo.starttime;
+	if( elapsed < 0.0f ) elapsed = 0.0f;
+
+	return bound( 0.0f, t + elapsed, len );
+}
+
+/*
+=================
+CL_DemoIsHeld
+
+true when the demo reader must not read messages.
+(called from CL_DemoReadMessage, replaces its old inline condition)
+=================
+*/
+static qboolean CL_DemoIsHeld( void )
+{
+	if( cl.paused && !cl.background )
+		return true;
+
+	// by default the console and menus don't stop the demo,
+	// so the control panel and the camera keep working
+	if( demo_ui_nopause.value )
+		return false;
+
+	return ( !cl.background && cls.key_dest != key_game ) || cls.key_dest == key_console;
+}
+
+static qboolean DT_CheckPlaying( void )
+{
+	if( cls.demoplayback )
+		return true;
+
+	Con_Printf( "Not playing a demo.\n" );
+	return false;
+}
+
+static qboolean DT_CheckSeekable( void )
+{
+	if( !DT_CheckPlaying( ))
+		return false;
+
+	if( cls.demoplayback != DEMO_XASH3D || cls.timedemo || !demo.directory.entries )
+	{
+		Con_Printf( S_ERROR "seeking is only supported for Xash3D demos.\n" );
+		return false;
+	}
+
+	return true;
+}
+
+static void DT_ClearTrail( void )
+{
+	tools.trail_head = 0;
+	tools.trail_count = 0;
+}
+
+/*
+=================
+DT_SeekTo
+
+absolute seek.
+forward: shift the demo clock, the reader catches up by itself
+backward: restart the demo, then shift forward (demos are a delta stream)
+=================
+*/
+static void DT_SeekTo( float target )
+{
+	float	length = CL_DemoGetLength();
+	float	now = CL_DemoGetTime();
+
+	tools.scan_active = false; // any seek cancels a running scan
+
+	// never run into dem_stop, that would end the demo
+	target = bound( 0.0f, target, Q_max( 0.0f, length - 0.25f ));
+
+	if( !tools.seek_active )
+		tools.seek_repause = cl.paused;
+
+	tools.seek_active = true;
+	tools.seek_applied = false;
+	tools.seek_target = target;
+	tools.seek_tries = 0;
+	tools.seek_wait = 0;
+	tools.seek_expire = host.realtime + 60.0;
+	tools.stepframes = 0;
+
+	if( tools.seek_restarting )
+		return; // already restarting, just retarget
+
+	if( target >= now )
+	{
+		Con_Printf( "seek to %.2f\n", target ); // forward, handled in CL_DemoFrame
+		return;
+	}
+
+	Con_Printf( "seek to %.2f (backwards: the demo reloads)\n", target );
+
+	// backward: the demo restarts, keep the console open and let it play until we reach the target
+	dt_keepconsole = ( cls.key_dest == key_console );
+	cl.paused = false;
+	Q_strncpy( tools.seek_name, cls.demoname, sizeof( tools.seek_name ));
+	tools.seek_restarting = true;
+	tools.seek_sawload = false;
+	DT_ClearTrail();
+
+	Cbuf_InsertText( va( "playdemo \"%s\"\n", tools.seek_name ));
+}
+
+static void DT_SeekCancel( void )
+{
+	dt_keepconsole = false;
+	tools.scan_pending = false;
+	tools.seek_active = false;
+	tools.seek_restarting = false;
+	tools.seek_applied = false;
+}
+
+/*
+=================
+DT_SeekFrame
+
+runs every frame from CL_DemoFrame
+=================
+*/
+static void DT_SeekFrame( void )
+{
+	float	now, delta;
+
+	if( !tools.seek_active )
+		return;
+
+	// while seeking the demo must run, whatever the pause state was: the pause is restored on arrival
+	cl.paused = false;
+
+	if( dt_keepconsole && cls.key_dest != key_console )
+		Key_SetKeyDest( key_console );
+
+	if( host.realtime > tools.seek_expire )
+	{
+		DT_SeekCancel();
+		return;
+	}
+
+	if( tools.seek_restarting )
+	{
+		// wait until we have seen the reload, and the new demo is really running
+		if( cls.demoplayback != DEMO_XASH3D || cls.state != ca_active || demo.entryIndex < 1 )
+		{
+			tools.seek_sawload = true;
+			tools.seek_wait = 0;
+			return;
+		}
+
+		if( !tools.seek_sawload || ++tools.seek_wait < 5 || demo.framecount < 3 )
+			return;
+
+		if( Q_strcmp( cls.demoname, tools.seek_name ))
+		{
+			DT_SeekCancel(); // another demo was started
+			return;
+		}
+
+		tools.seek_restarting = false;
+		tools.seek_applied = false;
+	}
+
+	if( cls.demoplayback != DEMO_XASH3D )
+	{
+		DT_SeekCancel();
+		return;
+	}
+
+	now = CL_DemoGetTime();
+	delta = tools.seek_target - now;
+
+	if( !tools.seek_applied )
+	{
+		if( delta > 0.02f && tools.seek_tries < 100 )
+		{
+			demo.starttime -= delta;	// the reader will catch up on the next frame
+			tools.seek_applied = true;
+			tools.seek_tries++;
+
+			if( cl.paused )
+				cl.paused = false;	// run until the messages are parsed
+			return;
+		}
+	}
+	else
+	{
+		if( CL_DemoIsHeld( ))
+			return;
+
+		if( delta > 0.05f && tools.seek_tries < 100 )
+		{
+			// a section boundary reset the clock, push again
+			tools.seek_applied = false;
+			return;
+		}
+	}
+
+	// arrived: throw away the sound and effect spam from the skipped messages
+	S_StopAllSounds( true );
+	CL_ClearEffects();
+	DT_ClearTrail();
+	tools.seek_active = false;
+	dt_keepconsole = false;
+
+	if( !tools.scan_pending )
+		Con_Printf( "seek done at %.2f\n", CL_DemoGetTime( ));
+
+	if( tools.scan_pending )
+	{
+		// we are at the start of the demo: begin the route scan
+		float len = CL_DemoGetLength();
+
+		tools.scan_pending = false;
+		tools.scan_active = true;
+		tools.scan_sampled = false;
+		tools.scan_count = 0;
+		tools.scan_lasttime = -1.0f;
+		tools.scan_stuck = 0;
+		tools.scan_step = Q_max( 0.2f, len / ( DT_MAXSCAN - 16 ));
+		cl.paused = false;
+		return;
+	}
+
+	if( tools.seek_repause )
+		cl.paused = true;
+}
+
+/*
+=================
+transport commands
+=================
+*/
+static void DT_Pause_f( void )
+{
+	if( !DT_CheckPlaying( ))
+		return;
+
+	if( Cmd_Argc() > 1 )
+		cl.paused = Q_atoi( Cmd_Argv( 1 )) ? true : false;
+	else cl.paused = !cl.paused;
+
+	tools.stepframes = 0;
+
+	if( cl.paused ) Con_Printf( "demo paused at %.2f\n", CL_DemoGetTime( ));
+	else Con_Printf( "demo playing\n" );
+
+	if( tools.seek_active )
+		tools.seek_repause = cl.paused;
+}
+
+static void DT_Step_f( void )
+{
+	int	n = 1;
+
+	if( !DT_CheckPlaying( ))
+		return;
+
+	if( Cmd_Argc() > 1 )
+		n = bound( 1, Q_atoi( Cmd_Argv( 1 )), 600 );
+
+	tools.stepframes = n;
+	cl.paused = false;
+
+	Con_Printf( "stepping %i frame%s\n", n, n == 1 ? "" : "s" );
+}
+
+static void DT_Skip_f( void )
+{
+	float	base;
+
+	if( !DT_CheckSeekable( ))
+		return;
+
+	if( Cmd_Argc() < 2 )
+	{
+		Con_Printf( S_USAGE "demo_skip <seconds> (negative goes back)\n" );
+		return;
+	}
+
+	// pressing the key several times adds up
+	base = tools.seek_active ? tools.seek_target : CL_DemoGetTime();
+	DT_SeekTo( base + Q_atof( Cmd_Argv( 1 )));
+}
+
+static void DT_Seek_f( void )
+{
+	if( !DT_CheckSeekable( ))
+		return;
+
+	if( Cmd_Argc() < 2 )
+	{
+		Con_Printf( S_USAGE "demo_seek <seconds>\n" );
+		return;
+	}
+
+	DT_SeekTo( Q_atof( Cmd_Argv( 1 )));
+}
+
+static void DT_Speed_f( void )
+{
+	if( Cmd_Argc() < 2 )
+	{
+		Con_Printf( "demo speed is %g (demo_speed <0.05 - 8>)\n", sys_timescale.value );
+		return;
+	}
+
+	Cvar_DirectSetValue( &sys_timescale, bound( 0.05f, Q_atof( Cmd_Argv( 1 )), 8.0f ));
+	Con_Printf( "demo speed %g\n", sys_timescale.value );
+}
+
+/*
+demo_loop <a> <b>   loop between two times
+demo_loop           toggle the loop
+demo_loop a|b       use the current time as the loop start / end
+*/
+static void DT_Loop_f( void )
+{
+	if( !DT_CheckPlaying( ))
+		return;
+
+	if( Cmd_Argc() >= 3 )
+	{
+		tools.loop_a = Q_atof( Cmd_Argv( 1 ));
+		tools.loop_b = Q_atof( Cmd_Argv( 2 ));
+		tools.loop = tools.loop_b > tools.loop_a;
+	}
+	else if( Cmd_Argc() == 2 && !Q_stricmp( Cmd_Argv( 1 ), "a" ))
+	{
+		tools.loop_a = CL_DemoGetTime();
+		if( tools.loop_b <= tools.loop_a ) tools.loop = false;
+	}
+	else if( Cmd_Argc() == 2 && !Q_stricmp( Cmd_Argv( 1 ), "b" ))
+	{
+		tools.loop_b = CL_DemoGetTime();
+		tools.loop = tools.loop_b > tools.loop_a;
+	}
+	else if( Cmd_Argc() == 2 && !Q_stricmp( Cmd_Argv( 1 ), "off" ))
+	{
+		tools.loop = false;
+	}
+	else tools.loop = !tools.loop && tools.loop_b > tools.loop_a;
+
+	Con_Printf( "loop %s (%.2f - %.2f)\n", tools.loop ? "ON" : "off", tools.loop_a, tools.loop_b );
+}
+
+static int DT_TargetIndex( void );
+
+/*
+demo_scan          read the whole route of the current target (rewinds the demo, then returns here)
+demo_scan cancel   stop
+*/
+static void DT_Scan_f( void )
+{
+	if( Cmd_Argc() > 1 && !Q_stricmp( Cmd_Argv( 1 ), "cancel" ))
+	{
+		if( tools.scan_active || tools.scan_pending )
+		{
+			tools.scan_active = false;
+			tools.scan_pending = false;
+			DT_SeekTo( tools.scan_return );
+			tools.seek_repause = tools.scan_repause;
+		}
+		return;
+	}
+
+	if( !DT_CheckSeekable( ) || tools.scan_active || tools.scan_pending )
+		return;
+
+	tools.scan_target = DT_TargetIndex();
+	tools.scan_return = CL_DemoGetTime();
+	tools.scan_repause = cl.paused;
+	tools.scan_count = 0;
+	tools.scan_pending = true;
+
+	Con_Printf( "scanning the route of entity %i, the demo will rewind and fast-forward once...\n", tools.scan_target );
+
+	DT_SeekTo( 0.0f );
+	tools.seek_repause = false;
+}
+
+static void DT_Info_f( void )
+{
+	if( !DT_CheckPlaying( ))
+		return;
+
+	Con_Printf( "time %.2f / %.2f, %s, speed %g, loop %s (%.2f - %.2f)\n", CL_DemoGetTime(), CL_DemoGetLength(),
+		cl.paused ? "paused" : "playing", sys_timescale.value, tools.loop ? "on" : "off", tools.loop_a, tools.loop_b );
+	Con_Printf( "camera mode %i, target %i, %i path keys, path %s\n", tools.mode, tools.target,
+		tools.numkeys, tools.path_play ? "playing" : "stopped" );
+}
+
+/*
+=================
+camera helpers
+=================
+*/
+static qboolean DT_EntityOrigin( int idx, vec3_t out )
+{
+	cl_entity_t	*ent;
+
+	if( idx <= 0 || idx >= clgame.maxEntities || !clgame.entities )
+		return false;
+
+	ent = &clgame.entities[idx];
+	VectorCopy( ent->origin, out );
+
+	return true;
+}
+
+static int DT_TargetIndex( void )
+{
+	return tools.target > 0 ? tools.target : cl.viewentity;
+}
+
+static void DT_SetMode( dtcam_t mode )
+{
+	if( !DT_CheckPlaying( ))
+		return;
+
+	// start from whatever is on screen right now, so there is no jump
+	if( tools.have_out )
+	{
+		VectorCopy( tools.out_org, tools.org );
+		VectorCopy( tools.out_ang, tools.ang );
+		tools.fov = tools.out_fov;
+	}
+
+	VectorClear( tools.vel );
+	tools.chase_valid = false;
+	tools.mouse_primed = false;
+	tools.mode = mode;
+	tools.path_play = false;
+
+	{
+		static const char *names[] = { "recorded view", "free", "tripod", "third person", "chase" };
+
+		Con_Printf( "camera: %s\n", names[mode] );
+	}
+}
+
+static void DT_Pov_f( void ) { DT_SetMode( DTCAM_POV ); }
+
+static void DT_Free_f( void )
+{
+	DT_SetMode( tools.mode == DTCAM_FREE ? DTCAM_POV : DTCAM_FREE );
+	if( tools.mode == DTCAM_FREE )
+		Con_Printf( "free camera: WASD move, SPACE up, CTRL down, SHIFT fast, ALT slow, mouse look\n" );
+}
+
+static void DT_Tripod_f( void ) { DT_SetMode( tools.mode == DTCAM_TRIPOD ? DTCAM_POV : DTCAM_TRIPOD ); }
+
+static void DT_Third_f( void )
+{
+	if( Cmd_Argc() > 1 ) Cvar_DirectSetValue( &demo_camdist, Q_atof( Cmd_Argv( 1 )));
+	DT_SetMode( DTCAM_THIRD );
+}
+
+static void DT_Chase_f( void )
+{
+	if( Cmd_Argc() > 1 ) Cvar_DirectSetValue( &demo_camdist, Q_atof( Cmd_Argv( 1 )));
+	DT_SetMode( DTCAM_CHASE );
+}
+
+static int DT_NextPlayer( int from, int dir )
+{
+	int	count = cl.maxclients;
+
+	if( count <= 0 ) return 0;
+
+	for( int i = 1; i <= count; i++ )
+	{
+		int idx = from + dir * i;
+
+		while( idx < 1 ) idx += count;
+		while( idx > count ) idx -= count;
+
+		if( cl.players[idx - 1].name[0] )
+			return idx;
+	}
+
+	return 0;
+}
+
+/*
+demo_target me | <entity> | next | prev
+*/
+static void DT_Target_f( void )
+{
+	const char *arg;
+
+	if( Cmd_Argc() < 2 )
+	{
+		Con_Printf( "target is %i (0 = recorded player). usage: demo_target me|next|prev|<entity>\n", tools.target );
+		return;
+	}
+
+	arg = Cmd_Argv( 1 );
+
+	if( !Q_stricmp( arg, "me" )) tools.target = 0;
+	else if( !Q_stricmp( arg, "next" )) tools.target = DT_NextPlayer( DT_TargetIndex(), 1 );
+	else if( !Q_stricmp( arg, "prev" )) tools.target = DT_NextPlayer( DT_TargetIndex(), -1 );
+	else tools.target = bound( 0, Q_atoi( arg ), Q_max( 0, clgame.maxEntities - 1 ));
+
+	tools.chase_valid = false;
+	DT_ClearTrail();
+
+	Con_Printf( "target is %i%s\n", DT_TargetIndex(), tools.target ? "" : " (recorded player)" );
+}
+
+/*
+=================
+camera path
+
+keys are tied to the demo clock. position: catmull-rom through the keys,
+angles: slerp, fov: linear
+=================
+*/
+static void DT_PathEval( float t, vec3_t org, vec3_t ang, float *fov )
+{
+	int	i, i0, i2, i3;
+	float	u, span;
+	const dtkey_t *k0, *k1, *k2, *k3;
+
+	if( t <= tools.keys[0].time || tools.numkeys == 1 )
+	{
+		VectorCopy( tools.keys[0].org, org );
+		VectorCopy( tools.keys[0].ang, ang );
+		*fov = tools.keys[0].fov;
+		return;
+	}
+
+	if( t >= tools.keys[tools.numkeys - 1].time )
+	{
+		i = tools.numkeys - 1;
+		VectorCopy( tools.keys[i].org, org );
+		VectorCopy( tools.keys[i].ang, ang );
+		*fov = tools.keys[i].fov;
+		return;
+	}
+
+	for( i = 0; i < tools.numkeys - 2; i++ )
+	{
+		if( t < tools.keys[i + 1].time )
+			break;
+	}
+
+	i0 = Q_max( 0, i - 1 );
+	i2 = i + 1;
+	i3 = Q_min( tools.numkeys - 1, i + 2 );
+
+	k0 = &tools.keys[i0];
+	k1 = &tools.keys[i];
+	k2 = &tools.keys[i2];
+	k3 = &tools.keys[i3];
+
+	span = k2->time - k1->time;
+	u = span > 0.0001f ? ( t - k1->time ) / span : 0.0f;
+	u = bound( 0.0f, u, 1.0f );
+
+	for( int j = 0; j < 3; j++ )
+	{
+		float p0 = k0->org[j], p1 = k1->org[j], p2 = k2->org[j], p3 = k3->org[j];
+
+		org[j] = 0.5f * (( 2.0f * p1 ) + ( -p0 + p2 ) * u + ( 2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 ) * u * u
+			+ ( -p0 + 3.0f * p1 - 3.0f * p2 + p3 ) * u * u * u );
+	}
+
+	DT_SlerpAngles( k1->ang, k2->ang, u, ang );
+	*fov = k1->fov + ( k2->fov - k1->fov ) * u;
+}
+
+static void DT_PathAdd_f( void )
+{
+	dtkey_t	key;
+	int	pos;
+	float	t;
+
+	if( !DT_CheckPlaying( ))
+		return;
+
+	if( !tools.have_out )
+	{
+		Con_Printf( "no camera yet, wait for the first frame.\n" );
+		return;
+	}
+
+	t = ( Cmd_Argc() > 1 ) ? Q_atof( Cmd_Argv( 1 )) : CL_DemoGetTime();
+
+	key.time = t;
+	VectorCopy( tools.out_org, key.org );
+	VectorCopy( tools.out_ang, key.ang );
+	key.ang[ROLL] = tools.out_ang[ROLL];
+	key.fov = tools.out_fov;
+
+	// replace a key at the same time
+	for( pos = 0; pos < tools.numkeys; pos++ )
+	{
+		if( fabsf( tools.keys[pos].time - t ) < 0.02f )
+		{
+			tools.keys[pos] = key;
+			Con_Printf( "cam path key %i replaced at %.2f\n", pos, t );
+			return;
+		}
+	}
+
+	if( tools.numkeys >= DT_MAXKEYS )
+	{
+		Con_Printf( S_ERROR "too many path keys (%i)\n", DT_MAXKEYS );
+		return;
+	}
+
+	for( pos = 0; pos < tools.numkeys && tools.keys[pos].time < t; pos++ );
+
+	memmove( &tools.keys[pos + 1], &tools.keys[pos], ( tools.numkeys - pos ) * sizeof( dtkey_t ));
+	tools.keys[pos] = key;
+	tools.numkeys++;
+
+	Con_Printf( "cam path key %i added at %.2f (%i keys)\n", pos, t, tools.numkeys );
+}
+
+static void DT_PathRemove_f( void )
+{
+	int	n = -1;
+
+	if( !tools.numkeys )
+		return;
+
+	if( Cmd_Argc() > 1 ) n = Q_atoi( Cmd_Argv( 1 ));
+	else
+	{
+		// nearest to now
+		float best = 1e9f, t = CL_DemoGetTime();
+
+		for( int i = 0; i < tools.numkeys; i++ )
+		{
+			if( fabsf( tools.keys[i].time - t ) < best )
+			{
+				best = fabsf( tools.keys[i].time - t );
+				n = i;
+			}
+		}
+	}
+
+	if( n < 0 || n >= tools.numkeys )
+	{
+		Con_Printf( S_ERROR "no such key\n" );
+		return;
+	}
+
+	memmove( &tools.keys[n], &tools.keys[n + 1], ( tools.numkeys - n - 1 ) * sizeof( dtkey_t ));
+	tools.numkeys--;
+	Con_Printf( "cam path key %i removed (%i left)\n", n, tools.numkeys );
+}
+
+static void DT_PathClear_f( void )
+{
+	tools.numkeys = 0;
+	tools.path_play = false;
+	Con_Printf( "cam path cleared\n" );
+}
+
+static void DT_PathList_f( void )
+{
+	for( int i = 0; i < tools.numkeys; i++ )
+	{
+		const dtkey_t *k = &tools.keys[i];
+
+		Con_Printf( "%3i  t=%.2f  org %.0f %.0f %.0f  ang %.1f %.1f %.1f  fov %.1f\n", i, k->time,
+			k->org[0], k->org[1], k->org[2], k->ang[0], k->ang[1], k->ang[2], k->fov );
+	}
+
+	Con_Printf( "%i keys\n", tools.numkeys );
+}
+
+/*
+path_play        start the path
+path_play seek   jump to the first key, then start
+path_stop        back to the previous camera
+*/
+static void DT_PathPlay_f( void )
+{
+	if( !DT_CheckPlaying( ))
+		return;
+
+	if( !tools.numkeys )
+	{
+		Con_Printf( S_ERROR "the path has no keys\n" );
+		return;
+	}
+
+	if( Cmd_Argc() > 1 && !Q_stricmp( Cmd_Argv( 1 ), "seek" ) && DT_CheckSeekable( ))
+		DT_SeekTo( tools.keys[0].time );
+
+	tools.path_play = true;
+	Con_Printf( "cam path playing (%i keys, %.2f - %.2f)\n", tools.numkeys, tools.keys[0].time, tools.keys[tools.numkeys - 1].time );
+}
+
+static void DT_PathStop_f( void )
+{
+	tools.path_play = false;
+	Con_Printf( "cam path stopped\n" );
+}
+
+static void DT_PathGoto_f( void )
+{
+	int	n;
+
+	if( Cmd_Argc() < 2 )
+	{
+		Con_Printf( S_USAGE "path_goto <key>\n" );
+		return;
+	}
+
+	n = Q_atoi( Cmd_Argv( 1 ));
+
+	if( n < 0 || n >= tools.numkeys )
+	{
+		Con_Printf( S_ERROR "no such key\n" );
+		return;
+	}
+
+	// jump the demo to the key time, the camera is placed by the path (path_play) or goes free
+	if( DT_CheckSeekable( ))
+		DT_SeekTo( tools.keys[n].time );
+
+	DT_SetMode( DTCAM_FREE );
+	VectorCopy( tools.keys[n].org, tools.org );
+	VectorCopy( tools.keys[n].ang, tools.ang );
+	tools.fov = tools.keys[n].fov;
+}
+
+static void DT_PathName( char *out, size_t size )
+{
+	Q_snprintf( out, size, "campath_%s.txt", Cmd_Argc() > 1 ? Cmd_Argv( 1 ) : "default" );
+}
+
+static void DT_PathSave_f( void )
+{
+	char	name[MAX_QPATH];
+	file_t	*f;
+
+	DT_PathName( name, sizeof( name ));
+
+	if( !tools.numkeys )
+	{
+		Con_Printf( S_ERROR "the path has no keys\n" );
+		return;
+	}
+
+	f = FS_Open( name, "w", true );
+
+	if( !f )
+	{
+		Con_Printf( S_ERROR "couldn't write %s\n", name );
+		return;
+	}
+
+	for( int i = 0; i < tools.numkeys; i++ )
+	{
+		const dtkey_t *k = &tools.keys[i];
+
+		FS_Printf( f, "%f %f %f %f %f %f %f %f\n", k->time, k->org[0], k->org[1], k->org[2],
+			k->ang[0], k->ang[1], k->ang[2], k->fov );
+	}
+
+	FS_Close( f );
+	Con_Printf( "saved %i keys to %s\n", tools.numkeys, name );
+}
+
+static void DT_PathLoad_f( void )
+{
+	char	name[MAX_QPATH];
+	fs_offset_t	len = 0;
+	byte	*buf;
+	const char *p;
+
+	DT_PathName( name, sizeof( name ));
+	buf = FS_LoadFile( name, &len, false );
+
+	if( !buf )
+	{
+		Con_Printf( S_ERROR "couldn't read %s\n", name );
+		return;
+	}
+
+	tools.numkeys = 0;
+	p = (const char *)buf;
+
+	while( tools.numkeys < DT_MAXKEYS )
+	{
+		dtkey_t	k;
+		int	used = 0;
+
+		if( sscanf( p, "%f %f %f %f %f %f %f %f%n", &k.time, &k.org[0], &k.org[1], &k.org[2],
+			&k.ang[0], &k.ang[1], &k.ang[2], &k.fov, &used ) != 8 || used <= 0 )
+			break;
+
+		tools.keys[tools.numkeys++] = k;
+		p += used;
+	}
+
+	Mem_Free( buf );
+	Con_Printf( "loaded %i keys from %s\n", tools.numkeys, name );
+}
+
+/*
+=================
+DT_KeyDown
+
+finds a key by its engine name once (keydefs.h is not included here)
+=================
+*/
+static qboolean DT_KeyDown( int *cache, const char *name, const char *alt )
+{
+	if( *cache == 0 )
+	{
+		*cache = -1;
+
+		// scan the engine key names once, no dependency on the key constants
+		for( int k = 1; k < 256; k++ )
+		{
+			const char *kn = Key_KeynumToString( k );
+
+			if( kn && ( !Q_stricmp( kn, name ) || ( alt && !Q_stricmp( kn, alt ))))
+			{
+				*cache = k;
+				break;
+			}
+		}
+	}
+
+	return ( *cache > 0 ) ? Key_IsDown( *cache ) : false;
+}
+
+/*
+=================
+CL_DemoCameraOverride
+
+called from cl_view.c (V_GetRefParams) with the view the demo wants to show.
+returns true when the camera was replaced.
+org / ang / fov are changed in place.
+=================
+*/
+qboolean CL_DemoCameraOverride( vec3_t org, vec3_t ang, float *fov )
+{
+	qboolean	changed = false;
+	float	frametime;
+	vec3_t	tgt, pov_org, pov_ang;
+	float	pov_fov;
+	static int	k_space, k_ctrl, k_shift, k_alt;
+
+	if( !cls.demoplayback || cls.state != ca_active )
+	{
+		tools.mode = DTCAM_POV;
+		tools.path_play = false;
+		tools.have_out = false;
+		return false;
+	}
+
+	VectorCopy( org, pov_org );
+	VectorCopy( ang, pov_ang );
+	pov_fov = *fov;
+
+	// real time, not demo time: the camera must keep working while the demo is paused or slowed down
+	if( tools.lastframe != host.framecount )
+	{
+		double now = Platform_DoubleTime();
+
+		frametime = bound( 0.0, now - tools.lasttime, 0.1 );
+		tools.lasttime = now;
+		tools.lastframe = host.framecount;
+
+		// route scan: one sample per step, taken after the entities were updated for this frame
+		if( tools.scan_active && !tools.scan_sampled )
+		{
+			vec3_t	spos;
+			float	st = CL_DemoGetTime();
+
+			if( DT_EntityOrigin( tools.scan_target, spos ) && tools.scan_count < DT_MAXSCAN )
+			{
+				tools.scan[tools.scan_count].time = st;
+				VectorCopy( spos, tools.scan[tools.scan_count].org );
+				tools.scan_count++;
+			}
+
+			if( st <= tools.scan_lasttime + 0.001f ) tools.scan_stuck++;
+			else tools.scan_stuck = 0;
+
+			tools.scan_lasttime = st;
+			tools.scan_sampled = true;
+		}
+
+		if( tools.mode == DTCAM_FREE && cls.key_dest == key_game && !host.mouse_visible )
+		{
+			float	mx = 0.0f, my = 0.0f, speed;
+			vec3_t	fwd, right, up, wish = { 0, 0, 0 };
+
+			Platform_MouseMove( &mx, &my );
+
+			if( mx == 0.0f && my == 0.0f )
+			{
+				// no relative mouse mode (Windows client dll without SDL): use the cursor position
+				// and put the cursor back in the middle of the window every frame
+				int	x = 0, y = 0, cx = refState.width / 2, cy = refState.height / 2;
+
+				Platform_GetMousePos( &x, &y );
+
+				if( tools.mouse_primed )
+				{
+					mx = x - cx;
+					my = y - cy;
+				}
+
+				if( x != cx || y != cy )
+					Platform_SetMousePos( cx, cy );
+
+				tools.mouse_primed = true;
+			}
+
+			tools.ang[PITCH] = bound( -89.0f, tools.ang[PITCH] + my * m_pitch.value * demo_freesens.value, 89.0f );
+			tools.ang[YAW] -= mx * m_yaw.value * demo_freesens.value;
+
+			AngleVectors( tools.ang, fwd, right, up );
+
+			if( Key_IsDown( 'w' )) VectorAdd( wish, fwd, wish );
+			if( Key_IsDown( 's' )) VectorSubtract( wish, fwd, wish );
+			if( Key_IsDown( 'd' )) VectorAdd( wish, right, wish );
+			if( Key_IsDown( 'a' )) VectorSubtract( wish, right, wish );
+			if( DT_KeyDown( &k_space, "space", NULL )) wish[2] += 1.0f;
+			if( DT_KeyDown( &k_ctrl, "ctrl", "lctrl" )) wish[2] -= 1.0f;
+
+			speed = demo_freespeed.value;
+			if( DT_KeyDown( &k_shift, "shift", "lshift" )) speed *= 3.0f;
+			if( DT_KeyDown( &k_alt, "alt", "lalt" )) speed *= 0.25f;
+
+			if( VectorLength( wish ) > 1.0f )
+				VectorNormalize( wish );
+
+			VectorScale( wish, speed, wish );
+			VectorLerp( tools.vel, DT_Blend( demo_freeaccel.value, frametime ), wish, tools.vel );
+			VectorMA( tools.org, frametime, tools.vel, tools.org );
+		}
+		else if( tools.mode == DTCAM_TRIPOD && DT_EntityOrigin( DT_TargetIndex(), tgt ))
+		{
+			vec3_t aim, want;
+
+			VectorCopy( tgt, aim );
+			aim[2] += demo_camheight.value;
+			DT_AimAngles( tools.org, aim, want );
+			DT_SlerpAngles( tools.ang, want, DT_Blend( demo_camsmooth.value, frametime ), tools.ang );
+		}
+		else if(( tools.mode == DTCAM_THIRD || tools.mode == DTCAM_CHASE ) && DT_EntityOrigin( DT_TargetIndex(), tgt ))
+		{
+			vec3_t	fwd, base, want;
+			int	idx = DT_TargetIndex();
+
+			if( tools.mode == DTCAM_THIRD )
+			{
+				if( idx == cl.viewentity )
+				{
+					VectorCopy( pov_ang, want );
+				}
+				else
+				{
+					// player models store a third of the view pitch
+					VectorCopy( clgame.entities[idx].angles, want );
+					want[PITCH] = bound( -89.0f, -want[PITCH] * 3.0f, 89.0f );
+				}
+
+				VectorCopy( want, tools.ang );
+			}
+			else
+			{
+				// follow the direction the target is moving
+				if( tools.chase_valid && frametime > 0.0001f )
+				{
+					float dx = tgt[0] - tools.chase_last[0], dy = tgt[1] - tools.chase_last[1];
+
+					if(( dx * dx + dy * dy ) / ( frametime * frametime ) > 30.0f * 30.0f )
+					{
+						float yaw = RAD2DEG( atan2f( dy, dx ));
+						tools.chase_yaw += DT_AngleDiff( yaw, tools.chase_yaw ) * DT_Blend( demo_camsmooth.value, frametime );
+					}
+				}
+				else if( !tools.chase_valid )
+				{
+					tools.chase_yaw = pov_ang[YAW];
+				}
+
+				VectorCopy( tgt, tools.chase_last );
+				tools.chase_valid = true;
+
+				tools.ang[PITCH] = 15.0f;
+				tools.ang[YAW] = tools.chase_yaw;
+				tools.ang[ROLL] = 0.0f;
+			}
+
+			VectorCopy( tgt, base );
+			base[2] += demo_camheight.value;
+			AngleVectors( tools.ang, fwd, NULL, NULL );
+			VectorMA( base, -demo_camdist.value, fwd, tools.org );
+		}
+	}
+
+	// build the final view
+	if( tools.mode != DTCAM_POV )
+	{
+		VectorCopy( tools.org, org );
+		VectorCopy( tools.ang, ang );
+		ang[ROLL] = demo_camroll.value;
+		*fov = demo_camfov.value > 0.0f ? demo_camfov.value : pov_fov;
+		changed = true;
+	}
+
+	if( tools.path_play && tools.numkeys > 0 )
+	{
+		float	pfov;
+
+		DT_PathEval( CL_DemoGetTime(), org, ang, &pfov );
+		*fov = pfov;
+		changed = true;
+	}
+
+	VectorCopy( org, tools.out_org );
+	VectorCopy( ang, tools.out_ang );
+	tools.out_fov = *fov;
+	tools.have_out = true;
+
+	return changed;
+}
+
+/*
+=================
+helpers for the renderer hooks
+=================
+*/
+/*
+=================
+CL_DemoForceThirdPerson
+
+the engine asks CL_IsThirdPerson() to decide whether the local player model is drawn.
+true for every outside camera, so the model shows without the "thirdperson" command
+=================
+*/
+qboolean CL_DemoForceThirdPerson( void )
+{
+	return cls.demoplayback && ( tools.mode != DTCAM_POV || tools.path_play );
+}
+
+qboolean CL_DemoHideHUD( void )
+{
+	return cls.demoplayback && demo_hidehud.value;
+}
+
+qboolean CL_DemoHideViewModel( void )
+{
+	return cls.demoplayback && ( demo_hideviewmodel.value || tools.mode != DTCAM_POV || tools.path_play );
+}
+
+/*
+=================
+CL_DemoDraw3D
+
+draws the camera path, key cameras and the target trail.
+call it where the renderer draws client transparent triangles (3D mode, view already set up).
+=================
+*/
+static void DT_Line( const vec3_t a, const vec3_t b )
+{
+	ref.dllFuncs.Vertex3f( a[0], a[1], a[2] );
+	ref.dllFuncs.Vertex3f( b[0], b[1], b[2] );
+}
+
+void CL_DemoDraw3D( void )
+{
+	float	t;
+	int	near_key = -1;
+
+	if( !cls.demoplayback || demo_hidehud.value )
+		return;
+
+	if( !( demo_pathshow.value && tools.numkeys > 0 ) && !( demo_trail.value && tools.trail_count > 1 )
+		&& !( demo_route.value && tools.scan_count > 1 && !tools.scan_active ))
+		return;
+
+	t = CL_DemoGetTime();
+
+	ref.dllFuncs.TriRenderMode( kRenderTransAdd );
+	ref.dllFuncs.GL_Bind( XASH_TEXTURE0, R_GetBuiltinTexture( REF_WHITE_TEXTURE ));
+
+	// camera path
+	if( demo_pathshow.value && tools.numkeys > 0 )
+	{
+		float	best = 1e9f;
+
+		for( int i = 0; i < tools.numkeys; i++ )
+		{
+			if( fabsf( tools.keys[i].time - t ) < best )
+			{
+				best = fabsf( tools.keys[i].time - t );
+				near_key = i;
+			}
+		}
+
+		if( tools.numkeys > 1 )
+		{
+			float t0 = tools.keys[0].time, t1 = tools.keys[tools.numkeys - 1].time;
+			float step = Q_max(( t1 - t0 ) / 300.0f, 0.01f );
+			vec3_t prev, cur, a;
+			float f;
+
+			ref.dllFuncs.Color4f( 0.0f, 1.0f, 1.0f, 1.0f );
+			ref.dllFuncs.Begin( TRI_LINES );
+			DT_PathEval( t0, prev, a, &f );
+
+			for( float s = t0 + step; s < t1 + step; s += step )
+			{
+				DT_PathEval( Q_min( s, t1 ), cur, a, &f );
+				DT_Line( prev, cur );
+				VectorCopy( cur, prev );
+			}
+
+			ref.dllFuncs.End();
+		}
+
+		// key cameras as small pyramids
+		for( int i = 0; i < tools.numkeys; i++ )
+		{
+			const dtkey_t *k = &tools.keys[i];
+			vec3_t fwd, right, up, c[4], tip;
+
+			AngleVectors( k->ang, fwd, right, up );
+			VectorCopy( k->org, tip );
+
+			for( int j = 0; j < 4; j++ )
+			{
+				float sx = ( j & 1 ) ? 12.0f : -12.0f, sy = ( j & 2 ) ? 8.0f : -8.0f;
+
+				VectorMA( tip, 24.0f, fwd, c[j] );
+				VectorMA( c[j], sx, right, c[j] );
+				VectorMA( c[j], sy, up, c[j] );
+			}
+
+			if( i == near_key ) ref.dllFuncs.Color4f( 1.0f, 1.0f, 0.0f, 1.0f );
+			else ref.dllFuncs.Color4f( 0.0f, 0.8f, 1.0f, 1.0f );
+
+			ref.dllFuncs.Begin( TRI_LINES );
+			for( int j = 0; j < 4; j++ ) DT_Line( tip, c[j] );
+			DT_Line( c[0], c[1] );
+			DT_Line( c[1], c[3] );
+			DT_Line( c[3], c[2] );
+			DT_Line( c[2], c[0] );
+			ref.dllFuncs.End();
+		}
+	}
+
+	// target trail
+	if( demo_trail.value && tools.trail_count > 1 )
+	{
+		float maxage = demo_traillen.value;
+
+		ref.dllFuncs.Color4f( 0.2f, 1.0f, 0.2f, 1.0f );
+		ref.dllFuncs.Begin( TRI_LINES );
+
+		for( int i = 1; i < tools.trail_count; i++ )
+		{
+			const dttrail_t *a = &tools.trail[( tools.trail_head - tools.trail_count + i - 1 + DT_MAXTRAIL ) % DT_MAXTRAIL];
+			const dttrail_t *b = &tools.trail[( tools.trail_head - tools.trail_count + i + DT_MAXTRAIL ) % DT_MAXTRAIL];
+
+			if( maxage > 0.0f && t - b->time > maxage )
+				continue;
+
+			DT_Line( a->org, b->org );
+		}
+
+		ref.dllFuncs.End();
+	}
+
+	// whole scanned route: green = already played, orange = still to come
+	if( demo_route.value && tools.scan_count > 1 && !tools.scan_active )
+	{
+		ref.dllFuncs.Begin( TRI_LINES );
+
+		for( int i = 1; i < tools.scan_count; i++ )
+		{
+			const dttrail_t *a = &tools.scan[i - 1], *b = &tools.scan[i];
+
+			if( b->time <= t ) ref.dllFuncs.Color4f( 0.2f, 1.0f, 0.2f, 1.0f );
+			else ref.dllFuncs.Color4f( 1.0f, 0.6f, 0.1f, 1.0f );
+
+			DT_Line( a->org, b->org );
+		}
+
+		ref.dllFuncs.End();
+	}
+
+	ref.dllFuncs.Color4f( 1.0f, 1.0f, 1.0f, 1.0f );
+	ref.dllFuncs.TriRenderMode( kRenderNormal );
+}
+
+/*
+=================
+panel helpers: cvars the demo panel may read, set and toggle by name
+=================
+*/
+static convar_t *const dt_panelcvars[] =
+{
+	&demo_entmode, &demo_radius, &demo_trail, &demo_route, &demo_pathshow, &demo_hidehud, &demo_hideviewmodel, &demo_ui_nopause,
+	&demo_freespeed, &demo_freeaccel, &demo_freesens, &demo_camfov, &demo_camroll, &demo_camdist,
+	&demo_camheight, &demo_camsmooth, &demo_traillen,
+};
+
+static convar_t *DT_FindPanelCvar( const char *name )
+{
+	for( int i = 0; i < (int)( sizeof( dt_panelcvars ) / sizeof( dt_panelcvars[0] )); i++ )
+	{
+		if( !Q_stricmp( dt_panelcvars[i]->name, name ))
+			return dt_panelcvars[i];
+	}
+
+	// renderer cvars (gl_demofx.c) and the wireframe switch live in the renderer
+	if( !Q_strnicmp( name, "r_demo_", 7 ) || !Q_stricmp( name, "gl_wireframe" ))
+		return Cvar_FindVar( name );
+
+	return NULL;
+}
+
+qboolean CL_DemoCvarIs( const char *name, const char *value )
+{
+	convar_t *cv = DT_FindPanelCvar( name );
+
+	return cv && cv->string && !Q_strcmp( cv->string, value );
+}
+
+float CL_DemoCvarGet( const char *name )
+{
+	convar_t *cv = DT_FindPanelCvar( name );
+
+	return cv ? cv->value : 0.0f;
+}
+
+void CL_DemoCvarSet( const char *name, float value )
+{
+	convar_t *cv = DT_FindPanelCvar( name );
+
+	if( cv ) Cvar_DirectSetValue( cv, value );
+}
+
+/*
+demo_toggle <cvar>   flips one of the demo switches and tells you the new value
+*/
+static void DT_Toggle_f( void )
+{
+	convar_t *cv;
+
+	if( Cmd_Argc() >= 2 && !Q_strnicmp( Cmd_Argv( 1 ), "r_demo_", 7 ) && !DT_FindPanelCvar( Cmd_Argv( 1 )))
+	{
+		Con_Printf( S_ERROR "%s doesn't exist: the renderer in use is not the new ref_gl.dll (copy build\\ref\\gl\\ref_gl.dll next to xash.dll)\n", Cmd_Argv( 1 ));
+		return;
+	}
+
+	if( Cmd_Argc() < 2 || !( cv = DT_FindPanelCvar( Cmd_Argv( 1 ))))
+	{
+		Con_Printf( S_USAGE "demo_toggle <demo_trail|demo_route|demo_pathshow|r_demo_noworld|gl_wireframe|demo_hidehud|demo_hideviewmodel|demo_ui_nopause>\n" );
+		return;
+	}
+
+	Cvar_DirectSetValue( cv, cv->value != 0.0f ? 0.0f : 1.0f );
+	Con_Printf( "%s %s\n", cv->name, cv->value != 0.0f ? "ON" : "off" );
+}
+
+/*
+=================
+CL_DemoPanelState
+
+everything the console's demo panel needs to draw itself
+=================
+*/
+qboolean CL_DemoPanelState( demopanel_state_t *st )
+{
+	if( !cls.demoplayback || cls.state != ca_active )
+		return false;
+
+	st->mode = tools.mode;
+	st->target = DT_TargetIndex();
+	st->numkeys = tools.numkeys;
+	st->scan_count = tools.scan_count;
+	st->paused = tools.seek_active ? tools.seek_repause : ( cl.paused != 0 );
+	st->loop = tools.loop;
+	st->path_play = tools.path_play;
+	st->scan_busy = tools.scan_active || tools.scan_pending;
+	st->seeking = tools.seek_active;
+	st->time = CL_DemoGetTime();
+	st->length = CL_DemoGetLength();
+	st->loop_a = tools.loop_a;
+	st->loop_b = tools.loop_b;
+	st->speed = sys_timescale.value;
+
+	return true;
+}
+
+/*
+=================
+demo_set <cvar> <value>   set one of the demo / render cvars and tell what happened
+demo_fxreset              back to the normal picture and normal players
+demo_ents <0-5>           entity filter
+=================
+*/
+static void DT_Set_f( void )
+{
+	convar_t *cv;
+
+	if( Cmd_Argc() >= 3 && !Q_strnicmp( Cmd_Argv( 1 ), "r_demo_", 7 ) && !DT_FindPanelCvar( Cmd_Argv( 1 )))
+	{
+		Con_Printf( S_ERROR "%s doesn't exist: the renderer in use is not the new ref_gl.dll (copy build\\ref\\gl\\ref_gl.dll next to xash.dll)\n", Cmd_Argv( 1 ));
+		return;
+	}
+
+	if( Cmd_Argc() < 3 || !( cv = DT_FindPanelCvar( Cmd_Argv( 1 ))))
+	{
+		Con_Printf( S_USAGE "demo_set <demo_* | r_demo_* | gl_wireframe> <value>\n" );
+		return;
+	}
+
+	Cvar_DirectSet( cv, Cmd_Argv( 2 ));
+	Con_Printf( "%s = %s\n", cv->name, cv->string );
+}
+
+static void DT_FxReset_f( void )
+{
+	static const char *const defaults[][2] =
+	{
+		{ "r_demo_bright", "0" }, { "r_demo_contrast", "1" }, { "r_demo_sat", "1" }, { "r_demo_tint", "255 255 255" },
+		{ "r_demo_depthview", "0" }, { "r_demo_dof", "0" }, { "r_demo_mblur", "0" }, { "r_demo_clip", "0" },
+		{ "r_demo_pmode", "0" }, { "r_demo_pmaterial", "0" }, { "r_demo_pthrough", "0" }, { "r_demo_pglow", "0" },
+		{ "r_demo_poutline", "0" }, { "gl_wireframe", "0" }, { "demo_entmode", "0" }, { "r_demo_noworld", "0" },
+	};
+
+	for( int i = 0; i < (int)( sizeof( defaults ) / sizeof( defaults[0] )); i++ )
+	{
+		convar_t *cv = DT_FindPanelCvar( defaults[i][0] );
+
+		if( cv ) Cvar_DirectSet( cv, defaults[i][1] );
+	}
+
+	Con_Printf( "render effects, player looks and entity filter reset\n" );
+}
+
+static void DT_Ents_f( void )
+{
+	static const char *const names[] =
+	{
+		"all entities", "players only", "selected player only", "everything within the radius of the target",
+		"players + everything within the radius", "no entities (map only)",
+	};
+	int mode;
+
+	if( Cmd_Argc() < 2 )
+	{
+		Con_Printf( S_USAGE "demo_ents <0-5>   (now %i: %s)\n", (int)demo_entmode.value, names[bound( 0, (int)demo_entmode.value, 5 )] );
+		return;
+	}
+
+	mode = bound( 0, Q_atoi( Cmd_Argv( 1 )), 5 );
+	Cvar_DirectSetValue( &demo_entmode, mode );
+	Con_Printf( "entities: %s%s\n", names[mode], ( mode == 3 || mode == 4 ) ? va( " (radius %g, target %i)", demo_radius.value, DT_TargetIndex( )) : "" );
+}
+
+/*
+=================
+CL_DemoEntityAllowed
+
+called for every entity before it goes into the draw list
+=================
+*/
+qboolean CL_DemoEntityAllowed( cl_entity_t *ent )
+{
+	int	mode = (int)demo_entmode.value;
+	int	target;
+	qboolean	isplayer;
+	vec3_t	tgt, pos;
+	float	r;
+
+	if( mode == 0 )
+		return true;
+
+	isplayer = ent->player || ( ent->index >= 1 && ent->index <= cl.maxclients );
+	target = DT_TargetIndex();
+
+	switch( mode )
+	{
+	case 1: return isplayer;
+	case 2: return isplayer && ent->index == target;
+	case 5: return false;
+	}
+
+	// 3: everything within the radius, 4: players always, the rest within the radius
+	if( ent->index == target )
+		return true;
+
+	if( mode == 4 && isplayer )
+		return true;
+
+	if( !DT_EntityOrigin( target, tgt ))
+		return true;
+
+	VectorCopy( ent->origin, pos );
+
+	// brush entities have their origin at 0 0 0, use the middle of the model
+	if( ent->model && ent->model->type == mod_brush )
+	{
+		for( int i = 0; i < 3; i++ )
+			pos[i] += ( ent->model->mins[i] + ent->model->maxs[i] ) * 0.5f;
+	}
+
+	r = Q_max( 16.0f, demo_radius.value );
+
+	return DT_DistSq( pos, tgt ) <= r * r;
+}
+
+/*
+=================
+CL_DemoRefreshEntities
+
+while paused the draw list isn't rebuilt. true once after a filter setting changed
+=================
+*/
+qboolean CL_DemoRefreshEntities( void )
+{
+	static int	lastmode = -1, lasttarget = -1;
+	static float	lastradius = -1.0f;
+	int	mode = (int)demo_entmode.value, target = DT_TargetIndex();
+
+	if( !cls.demoplayback )
+		return false;
+
+	if( mode == lastmode && target == lasttarget && demo_radius.value == lastradius )
+		return false;
+
+	lastmode = mode;
+	lasttarget = target;
+	lastradius = demo_radius.value;
+
+	return true;
+}
+
+static void DT_Clean_f( void )
+{
+	float	v;
+
+	if( Cmd_Argc() > 1 ) v = Q_atoi( Cmd_Argv( 1 )) ? 1.0f : 0.0f;
+	else v = ( demo_hidehud.value || demo_hideviewmodel.value ) ? 0.0f : 1.0f;
+
+	Cvar_DirectSetValue( &demo_hidehud, v );
+	Cvar_DirectSetValue( &demo_hideviewmodel, v );
+	Con_Printf( "clean feed %s (HUD and viewmodel)\n", v != 0.0f ? "ON" : "off" );
+}
+
+/*
+=================
+CL_DemoInit
+
+register cvars and commands (called from CL_InitLocal)
+=================
+*/
+void CL_DemoInit( void )
+{
+	Cvar_RegisterVariable( &demo_time );
+	Cvar_RegisterVariable( &demo_length );
+	Cvar_RegisterVariable( &demo_paused );
+	Cvar_RegisterVariable( &demo_ui_nopause );
+	Cvar_RegisterVariable( &demo_freespeed );
+	Cvar_RegisterVariable( &demo_freeaccel );
+	Cvar_RegisterVariable( &demo_freesens );
+	Cvar_RegisterVariable( &demo_camfov );
+	Cvar_RegisterVariable( &demo_camroll );
+	Cvar_RegisterVariable( &demo_camdist );
+	Cvar_RegisterVariable( &demo_camheight );
+	Cvar_RegisterVariable( &demo_camsmooth );
+	Cvar_RegisterVariable( &demo_entmode );
+	Cvar_RegisterVariable( &demo_radius );
+	Cvar_RegisterVariable( &demo_hidehud );
+	Cvar_RegisterVariable( &demo_hideviewmodel );
+	Cvar_RegisterVariable( &demo_pathshow );
+	Cvar_RegisterVariable( &demo_trail );
+	Cvar_RegisterVariable( &demo_traillen );
+	Cvar_RegisterVariable( &demo_route );
+
+	Cmd_AddCommand( "demo_pause", DT_Pause_f, "pause or resume the demo [0|1]" );
+	Cmd_AddCommand( "demo_step", DT_Step_f, "advance a paused demo by <n> frames" );
+	Cmd_AddCommand( "demo_skip", DT_Skip_f, "jump <seconds> forward or back (back reloads the demo)" );
+	Cmd_AddCommand( "demo_seek", DT_Seek_f, "jump to an absolute time in seconds" );
+	Cmd_AddCommand( "demo_speed", DT_Speed_f, "playback speed 0.05 - 8" );
+	Cmd_AddCommand( "demo_loop", DT_Loop_f, "demo_loop <a> <b> | a | b | off | (toggle)" );
+	Cmd_AddCommand( "demo_scan", DT_Scan_f, "read the whole route of the target ahead of time [cancel]" );
+	Cmd_AddCommand( "demo_info", DT_Info_f, "print the demo tools state" );
+	Cmd_AddCommand( "demo_set", DT_Set_f, "set a demo / render cvar: demo_set <cvar> <value>" );
+	Cmd_AddCommand( "demo_fxreset", DT_FxReset_f, "reset render effects, player looks and the entity filter" );
+	Cmd_AddCommand( "demo_ents", DT_Ents_f, "entity filter 0 all, 1 players, 2 selected, 3 radius, 4 players + radius, 5 none" );
+	Cmd_AddCommand( "demo_toggle", DT_Toggle_f, "flip a demo switch (demo_trail, demo_route, demo_hidehud...)" );
+	Cmd_AddCommand( "demo_clean", DT_Clean_f, "hide HUD and viewmodel [0|1]" );
+
+	Cmd_AddCommand( "demo_pov", DT_Pov_f, "back to the recorded view" );
+	Cmd_AddCommand( "demo_free", DT_Free_f, "toggle the free camera" );
+	Cmd_AddCommand( "demo_tripod", DT_Tripod_f, "toggle the tripod camera (fixed spot, looks at the target)" );
+	Cmd_AddCommand( "demo_third", DT_Third_f, "third person behind the target [distance]" );
+	Cmd_AddCommand( "demo_chase", DT_Chase_f, "chase camera behind the target's movement [distance]" );
+	Cmd_AddCommand( "demo_target", DT_Target_f, "me | next | prev | <entity>" );
+
+	Cmd_AddCommand( "path_add", DT_PathAdd_f, "add a camera key at the current demo time [time]" );
+	Cmd_AddCommand( "path_remove", DT_PathRemove_f, "remove a key [n] (default: nearest to now)" );
+	Cmd_AddCommand( "path_clear", DT_PathClear_f, "remove all keys" );
+	Cmd_AddCommand( "path_list", DT_PathList_f, "list the keys" );
+	Cmd_AddCommand( "path_play", DT_PathPlay_f, "play the camera path [seek]" );
+	Cmd_AddCommand( "path_stop", DT_PathStop_f, "stop the camera path" );
+	Cmd_AddCommand( "path_goto", DT_PathGoto_f, "jump to key <n>" );
+	Cmd_AddCommand( "path_save", DT_PathSave_f, "save keys to campath_<name>.txt" );
+	Cmd_AddCommand( "path_load", DT_PathLoad_f, "load keys from campath_<name>.txt" );
+}
+
+/*
+=================
+CL_DemoFrame
+
+called every frame from CL_ReadPackets, right after the demo messages were read
+=================
+*/
+void CL_DemoFrame( void )
+{
+	float	t;
+
+	if( dt_keepconsole && cls.key_dest != key_console )
+		Key_SetKeyDest( key_console );
+
+	if( !cls.demoplayback )
+	{
+		tools.stepframes = 0;
+		tools.mode = DTCAM_POV;
+		tools.path_play = false;
+		tools.scan_active = false;
+
+		// a rewind restarts the demo, so a short gap is normal, but not forever
+		if( tools.seek_active && !tools.seek_restarting )
+			DT_SeekCancel();
+		else if( tools.seek_active && host.realtime > tools.seek_expire )
+			DT_SeekCancel();
+
+		if( demo_time.value != 0.0f ) Cvar_DirectSetValue( &demo_time, 0.0f );
+		if( demo_length.value != 0.0f ) Cvar_DirectSetValue( &demo_length, 0.0f );
+		if( demo_paused.value != 0.0f ) Cvar_DirectSetValue( &demo_paused, 0.0f );
+		return;
+	}
+
+	DT_SeekFrame();
+
+	// route scan: push the clock forward a little each frame
+	if( tools.scan_active && tools.scan_sampled )
+	{
+		float len = CL_DemoGetLength();
+		float now = CL_DemoGetTime();
+
+		tools.scan_sampled = false;
+		S_StopAllSounds( true );
+		CL_ClearEffects();
+
+		if( now >= len - 0.6f || tools.scan_stuck > 120 || tools.scan_count >= DT_MAXSCAN )
+		{
+			tools.scan_active = false;
+			Con_Printf( "route scanned: %i points over %.1f seconds, going back\n", tools.scan_count, now );
+			DT_SeekTo( tools.scan_return );
+			tools.seek_repause = tools.scan_repause;
+		}
+		else
+		{
+			demo.starttime -= tools.scan_step;
+			cl.paused = false;
+		}
+	}
+
+	// frame stepping: pause again once the requested frames have run
+	if( tools.stepframes > 0 && --tools.stepframes == 0 )
+		cl.paused = true;
+
+	t = CL_DemoGetTime();
+
+	// A-B loop (a backward jump reloads the demo)
+	if( tools.loop && !tools.seek_active && !tools.scan_active && !cl.paused && cls.demoplayback == DEMO_XASH3D && t >= tools.loop_b )
+		DT_SeekTo( tools.loop_a );
+
+	// trail of the target
+	if( !cl.paused && !tools.seek_active && !tools.scan_active )
+	{
+		vec3_t	pos;
+		int	idx = DT_TargetIndex();
+
+		if( idx != tools.trail_target )
+		{
+			tools.trail_target = idx;
+			DT_ClearTrail();
+		}
+
+		if( DT_EntityOrigin( idx, pos ))
+		{
+			if( tools.trail_count > 0 )
+			{
+				const dttrail_t *last = &tools.trail[( tools.trail_head - 1 + DT_MAXTRAIL ) % DT_MAXTRAIL];
+
+				if( t < last->time ) DT_ClearTrail(); // time went backwards
+			}
+
+			if( tools.trail_count == 0 || DT_DistSq( pos, tools.trail[( tools.trail_head - 1 + DT_MAXTRAIL ) % DT_MAXTRAIL].org ) > 4.0f )
+			{
+				tools.trail[tools.trail_head].time = t;
+				VectorCopy( pos, tools.trail[tools.trail_head].org );
+				tools.trail_head = ( tools.trail_head + 1 ) % DT_MAXTRAIL;
+				tools.trail_count = Q_min( tools.trail_count + 1, DT_MAXTRAIL );
+			}
+		}
+	}
+
+	// the renderer's world clip box follows the target
+	if( CL_DemoCvarGet( "r_demo_clip" ) != 0.0f )
+	{
+		vec3_t	c;
+
+		if( DT_EntityOrigin( DT_TargetIndex(), c ))
+		{
+			CL_DemoCvarSet( "r_demo_clip_x", c[0] );
+			CL_DemoCvarSet( "r_demo_clip_y", c[1] );
+			CL_DemoCvarSet( "r_demo_clip_z", c[2] );
+		}
+	}
+
+	// readouts
+	if( cls.demoplayback == DEMO_XASH3D && demo.directory.entries )
+	{
+		float len = CL_DemoGetLength();
+
+		if( fabsf( demo_time.value - t ) > 0.001f ) Cvar_DirectSetValue( &demo_time, t );
+		if( fabsf( demo_length.value - len ) > 0.01f ) Cvar_DirectSetValue( &demo_length, len );
+	}
+
+	if(( demo_paused.value != 0.0f ) != ( cl.paused != 0 ))
+		Cvar_DirectSetValue( &demo_paused, cl.paused ? 1.0f : 0.0f );
 }

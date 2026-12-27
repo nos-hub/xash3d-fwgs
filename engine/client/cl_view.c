@@ -304,7 +304,12 @@ static void V_GetRefParams( ref_params_t *fd, ref_viewpass_t *rvp )
 	rvp->viewentity = fd->viewentity;
 
 	// calc FOV
-	rvp->fov_x = bound( 10.0f, cl.local.scr_fov, 150.0f ); // this is a final fov value
+	float scr_fov = cl.local.scr_fov;
+
+	// demo tools: free / tripod / third person / camera path
+	CL_DemoCameraOverride( rvp->vieworigin, rvp->viewangles, &scr_fov );
+
+	rvp->fov_x = bound( 10.0f, scr_fov, 150.0f ); // this is a final fov value
 
 	// first we need to compute FOV and other things that needs for frustum properly work
 	rvp->fov_y = V_CalcFov( &rvp->fov_x, clgame.viewport[2], clgame.viewport[3] );
@@ -408,6 +413,10 @@ void V_RenderView( void )
 	{
 		clgame.dllFuncs.pfnCalcRefdef( &rp );
 
+		// demo tools: hide the weapon model
+		if( CL_DemoHideViewModel( ))
+			clgame.viewent.model = NULL;
+
 		// client dll may replace viewmodel in pfnCalcRefdef, so set animtime again
 		// V_SetupViewModel did it only for the model known before this call
 		if( clgame.viewent.model && clgame.viewent.model->type == mod_studio )
@@ -430,6 +439,9 @@ void V_RenderView( void )
 
 	// draw debug triangles on a server
 	SV_DrawDebugTriangles ();
+
+	// demo tools: camera path, target trail, scanned route (3D state is still active here)
+	CL_DemoDraw3D ();
 	ref.dllFuncs.GL_BackendEndFrame ();
 }
 
@@ -540,7 +552,8 @@ void V_PostRender( void )
 	if( cls.state == ca_active && cls.signon == SIGNONS && cls.scrshot_action != scrshot_mapshot )
 	{
 		SCR_TileClear();
-		CL_DrawHUD( CL_ACTIVE );
+		if( !CL_DemoHideHUD( ))
+			CL_DrawHUD( CL_ACTIVE );
 		VGui_Paint();
 	}
 

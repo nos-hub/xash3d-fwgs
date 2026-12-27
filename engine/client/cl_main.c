@@ -3110,6 +3110,9 @@ static void CL_ReadPackets( void )
 
 	CL_ReadNetMessage();
 
+	// demo transport: step/skip/seek bookkeeping and panel readouts
+	CL_DemoFrame();
+
 	CL_ApplyAddAngle();
 
 	// hot precache and downloading resources
@@ -3662,7 +3665,7 @@ static void CL_ListMessages_f( void )
 
 /*
 =================
-CL_InitLocal
+cl_list_messages
 =================
 */
 static void CL_InitLocal( void )
@@ -3824,8 +3827,11 @@ static void CL_InitLocal( void )
 	Cmd_AddCommand( "richpresence_gamemode", Cmd_Null_f, "compatibility command, does nothing" );
 	Cmd_AddCommand( "richpresence_update", Cmd_Null_f, "compatibility command, does nothing" );
 
+	
 	Cmd_AddCommand( "cl_list_messages", CL_ListMessages_f, "list registered user messages" );
+	CL_DemoInit();
 }
+
 
 //============================================================================
 /*

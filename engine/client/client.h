@@ -1299,6 +1299,11 @@ qboolean Cmd_GetKeysList( const char *s, char *completedname, int length, qboole
 // identification.c
 //
 void ID_Init( void );
+
+//
+// cl_ss_auth.c
+//
+void CL_SSAuthChallenge_f( void );
 void ID_GetMD5ForAddress( char *key, netadr_t adr, size_t size );
 
 //

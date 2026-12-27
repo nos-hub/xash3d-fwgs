@@ -220,6 +220,8 @@ typedef struct sv_client_s
 	uint        extensions; // protocol extensions
 
 	char hashedcdkey[34];            // MD5 hash is 32 hex #'s, plus trailing 0
+	char ss_nonce[33];               // SourceSurge auth: pending challenge, empty if none
+	char ss_id[33];                  // verified identity, empty if not verified
 	char userinfo[MAX_INFO_STRING];  // name, etc (received from client)
 	char physinfo[MAX_INFO_STRING];  // set on server (transmit to client)
 	char useragent[MAX_INFO_STRING];
@@ -544,6 +546,7 @@ void SV_ClientPrintf( sv_client_t *cl, const char *fmt, ... ) FORMAT_CHECK( 2 );
 void SV_TogglePause( const char *msg );
 qboolean SV_ShouldUpdatePing( sv_client_t *cl );
 const char *SV_GetClientIDString( sv_client_t *cl );
+extern convar_t sv_ss_auth_address;
 sv_client_t *SV_ClientById( int id );
 sv_client_t *SV_ClientByName( const char *name );
 void SV_FullClientUpdate( sv_client_t *cl, sizebuf_t *msg );

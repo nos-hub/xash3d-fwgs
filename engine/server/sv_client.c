@@ -18,6 +18,8 @@ GNU General Public License for more details.
 #include "const.h"
 #include "server.h"
 #include "net_encode.h"
+#include "monocypher.h"
+#include "ss_auth.h"
 
 // challenges are valid for two consecutive windows of this size (max lifetime ~10s).
 #define CHALLENGE_WINDOW_SECONDS 5
@@ -522,6 +524,7 @@ static void SV_ConnectClient( netadr_t from )
 
 	Q_strncpy( newcl->hashedcdkey, Info_ValueForKey( protinfo, "uuid" ), 32 );
 	newcl->hashedcdkey[32] = '\0';
+	newcl->ss_nonce[0] = newcl->ss_id[0] = '\0';
 
 	// build protinfo answer
 	protinfo[0] = '\0';
@@ -826,6 +829,13 @@ const char *SV_GetClientIDString( sv_client_t *cl )
 
 	if( FBitSet( cl->flags, FCL_FAKECLIENT ))
 		return "ID_BOT";
+
+	// only a verified signature ever produces the SS_ prefix
+	if( cl->ss_id[0] )
+	{
+		Q_snprintf( result, sizeof( result ), "SS_%s", cl->ss_id );
+		return result;
+	}
 
 	if( NET_IsLocalAddress( cl->netchan.remote_address ))
 		return "ID_LOOPBACK";
@@ -1684,6 +1694,19 @@ static qboolean SV_New_f( sv_client_t *cl )
 		SV_RejectConnection( cl->netchan.remote_address, "%s\n", szRejectReason );
 		SV_DropClient( cl, false );
 		return true;
+	}
+
+	// ask the client to prove its identity
+	{
+		byte nonce[SS_NONCE_LEN / 2];
+
+		cl->ss_nonce[0] = 0;
+		if( SS_Random( nonce, sizeof( nonce )))
+		{
+			SS_ToHex( nonce, sizeof( nonce ), cl->ss_nonce );
+			MSG_BeginServerCmd( &msg, svc_stufftext );
+			MSG_WriteStringf( &msg, "ss_auth_challenge %s\n", cl->ss_nonce );
+		}
 	}
 
 	// server info string
@@ -3121,6 +3144,50 @@ static qboolean SV_EntGetVars_f( sv_client_t *cl )
 }
 
 // keep it sorted
+/*
+==================
+SV_SSAuth_f
+
+"ss_auth <public key> <signature>", one attempt per challenge
+==================
+*/
+static qboolean SV_SSAuth_f( sv_client_t *cl )
+{
+	byte pub[SS_PUB_LEN / 2], sig[SS_SIG_LEN / 2], hash[SS_ID_LEN / 2];
+	char message[256];
+	char nonce[sizeof( cl->ss_nonce )];
+	int len;
+
+	if( !cl->ss_nonce[0] || Cmd_Argc() != 3 )
+		return true;
+
+	Q_strncpy( nonce, cl->ss_nonce, sizeof( nonce ));
+	cl->ss_nonce[0] = 0;
+
+	if( !sv_ss_auth_address.string[0] )
+	{
+		Con_Printf( S_WARN "sv_ss_auth_address is not set, %s stays unranked\n", cl->name );
+		return true;
+	}
+
+	if( !SS_FromHex( Cmd_Argv( 1 ), pub, sizeof( pub )) || !SS_FromHex( Cmd_Argv( 2 ), sig, sizeof( sig )))
+		return true;
+
+	len = SS_AuthMessage( message, sizeof( message ), sv_ss_auth_address.string, nonce );
+
+	if( crypto_eddsa_check( sig, pub, (const byte *)message, len ) != 0 )
+	{
+		cl->ss_id[0] = 0;
+		Con_Printf( S_WARN "identity check failed for %s (does sv_ss_auth_address match the connect address?)\n", cl->name );
+		return true;
+	}
+
+	crypto_blake2b( hash, sizeof( hash ), pub, sizeof( pub ));
+	SS_ToHex( hash, sizeof( hash ), cl->ss_id );
+	Con_Printf( "%s verified as SS_%s\n", cl->name, cl->ss_id );
+	return true;
+}
+
 static const ucmd_t ucmds[] =
 {
 { "_sv_build_info", SV_SendBuildInfo_f },
@@ -3137,6 +3204,7 @@ static const ucmd_t ucmds[] =
 { "sendres", SV_SendRes_f },
 { "setinfo", SV_SetInfo_f },
 { "spawn", SV_Spawn_f },
+{ "ss_auth", SV_SSAuth_f },
 { "status", SV_ClientStatus_f },
 };
 

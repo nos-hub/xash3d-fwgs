@@ -19,6 +19,7 @@ GNU General Public License for more details.
 #include "platform/platform.h"
 
 // server cvars
+CVAR_DEFINE_AUTO( sv_ss_auth_address, "", FCVAR_PROTECTED, "public ip:port players connect to, needed to verify SourceSurge identities" );
 CVAR_DEFINE_AUTO( sv_lan, "0", 0, "server is a lan server ( no heartbeat, no authentication, no non-class C addresses, 9999.0 rate, etc." );
 CVAR_DEFINE_AUTO( sv_lan_rate, "20000.0", 0, "rate for lan server" );
 CVAR_DEFINE_AUTO( sv_nat, "0", 0, "enable NAT bypass for this server" );
@@ -956,6 +957,7 @@ void SV_Init( void )
 	Cvar_DirectSet( &sv_hostmap, GI->startmap );
 	Cvar_RegisterVariable( &sv_password );
 	Cvar_RegisterVariable( &sv_lan );
+	Cvar_RegisterVariable( &sv_ss_auth_address );
 	Cvar_RegisterVariable( &sv_nat );
 	Cvar_RegisterVariable( &violence_ablood );
 	Cvar_RegisterVariable( &violence_hblood );
